@@ -20,6 +20,7 @@ Les calculs communs (signature, PoW, Merkle, chaîne de garde, pseudonyme) sont 
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import time
 from contextlib import asynccontextmanager
@@ -31,6 +32,9 @@ from fastapi.responses import JSONResponse, Response
 from minio import Minio
 from prometheus_client import CONTENT_TYPE_LATEST, Counter, Gauge, Histogram, generate_latest
 from psycopg_pool import AsyncConnectionPool
+
+from app.domain.ingest_service import ingest_batch as ingest_batch_service
+from app.domain.pow_window import PowWindow
 
 BUCKET = "logs"
 NODES = ("n1", "n2", "n3")
@@ -188,10 +192,20 @@ async def db_watch(app: FastAPI) -> None:
         await asyncio.sleep(10)
 
 
+async def pow_watch(app: FastAPI) -> None:
+    """Expire la fenêtre même en l'absence de nouvelles requêtes."""
+    while True:
+        snapshot = await app.state.pow_window.snapshot()
+        metrics.pow_window_events.set(snapshot.events)
+        metrics.pow_difficulty.set(snapshot.difficulty)
+        await asyncio.sleep(0.5)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     settings = Settings()
     app.state.settings = settings
+    app.state.pow_window = PowWindow()
     app.state.db = AsyncConnectionPool(settings.db_dsn, min_size=2, max_size=10, open=False)
     await app.state.db.open(wait=False)
     app.state.minio = {
@@ -199,7 +213,8 @@ async def lifespan(app: FastAPI):
         for node in NODES
     }
     _init_label_sets()
-    watchers = [asyncio.create_task(storage_watch(app)), asyncio.create_task(db_watch(app))]
+    watchers = [asyncio.create_task(storage_watch(app)), asyncio.create_task(db_watch(app)),
+                asyncio.create_task(pow_watch(app))]
     # À vous : démarrer ici vos tâches de fond (vérificateur d'intégrité, réplication...).
     yield
     for watcher in watchers:
@@ -253,7 +268,44 @@ def todo(part: str) -> JSONResponse:
 
 @app.post("/ingest/batch")
 async def ingest_batch(request: Request):
-    return todo("partie 2")
+    raw = await request.body()
+    start = time.perf_counter()
+    received_at = datetime.now(timezone.utc)
+    # Comptage défensif : aucune valeur du lot ne doit être journalisée.
+    try:
+        data = json.loads(raw)
+        logs = data.get("logs") if isinstance(data, dict) else None
+        count = len(logs) if isinstance(logs, list) and len(logs) <= 500 else 0
+    except (ValueError, UnicodeError, RecursionError):
+        count = 0
+    if count:
+        metrics.logs_received.inc(count)
+    try:
+        settings = request.app.state.settings
+        outcome = await ingest_batch_service(
+            raw, received_at=received_at,
+            client_ip=request.client.host if request.client else "",
+            pool=request.app.state.db, hmac_key=settings.hmac_key, master_key=settings.master_key,
+            generator_fingerprint=settings.generator_key_fingerprint, pow_window=request.app.state.pow_window,
+        )
+        snapshot = await request.app.state.pow_window.snapshot()
+        metrics.pow_window_events.set(snapshot.events)
+        metrics.pow_difficulty.set(snapshot.difficulty)
+        if outcome.required_difficulty is not None:
+            metrics.pow_validations.labels(result="rejected" if outcome.cause == "pow" else "accepted").inc()
+        if outcome.cause is not None:
+            metrics.batches.labels(result="rejected").inc()
+            metrics.rejections.labels(cause=outcome.cause).inc()
+            return JSONResponse({"detail": "invalid batch", "cause": outcome.cause}, status_code=outcome.http_code)
+        metrics.batches.labels(result="accepted").inc()
+        metrics.logs_accepted.inc(count)
+        metrics.ingestion_seconds.observe(time.perf_counter() - start)
+        for kind, amount in outcome.redactions.items():
+            metrics.secret_redactions.labels(kind=kind).inc(amount)
+        return JSONResponse({"status": "pending", "batch_id": str(outcome.batch_id)}, status_code=202)
+    except Exception:
+        # Ne pas journaliser l'exception ou des valeurs issues du lot.
+        return JSONResponse({"detail": "ingestion unavailable"}, status_code=503)
 
 
 @app.get("/storage/status")

@@ -10,8 +10,13 @@ from minio.error import S3Error
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app.infra.minio_store import (
     IntegrityMismatch, MinioStore, ObjectConflict, ObjectNotFound,
-    put_object_idempotent, read_object, restore_n1_from_n2, verify_object,
+    put_object_idempotent, read_archived_event, read_manifest, read_object, restore_n1_from_n2, verify_object,
 )
+from app.domain.archive import build_manifest
+from app.domain.merkle import build_merkle_batch
+from test_validation_structure import batch_fixture
+from uuid import UUID
+import json
 
 
 class Response:
@@ -85,3 +90,23 @@ class MinioStoreTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(IntegrityMismatch):
             await put_object_idempotent(self.store, "n1", "batch", self.data, expected_sha256="0" * 64)
         self.assertEqual(self.clients["n1"].puts, 0)
+
+    async def test_verified_manifest_and_archive_event(self):
+        batch = batch_fixture()
+        merkle = build_merkle_batch(batch["logs"])
+        manifest = build_manifest(batch_id=UUID(batch["batch_id"]), created_at=batch["created_at"],
+                                  source_module=batch["source_module"], payload_hash="1" * 64,
+                                  merkle=merkle, object_sha256="2" * 64,
+                                  key_fingerprint="3" * 64, custody_hash="4" * 64)
+        await put_object_idempotent(self.store, "n2", "manifest", manifest.data, expected_sha256=manifest.sha256)
+        read = await read_manifest(self.store, node="n2", key="manifest", expected_sha256=manifest.sha256)
+        self.assertEqual(read["merkle_root"], merkle.root)
+        with self.assertRaises(IntegrityMismatch):
+            await read_manifest(self.store, node="n2", key="manifest", expected_sha256="0" * 64)
+        archive = json.dumps({"format_version": 1, "events": [{"log_id": "masked"}]}).encode()
+        digest = hashlib.sha256(archive).hexdigest()
+        await put_object_idempotent(self.store, "n2", "archive", archive, expected_sha256=digest)
+        self.assertEqual(await read_archived_event(self.store, node="n2", key="archive",
+                                                  expected_sha256=digest, leaf_index=0), {"log_id": "masked"})
+        with self.assertRaises(ValueError):
+            await read_archived_event(self.store, node="n2", key="archive", expected_sha256=digest, leaf_index=1)

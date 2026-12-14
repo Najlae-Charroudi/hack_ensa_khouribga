@@ -7,7 +7,9 @@ from uuid import UUID
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app import hklib
-from app.infra.repositories.custody_repo import CustodyInput, ReplayDetected, append_custody
+from app.infra.repositories.custody_repo import (
+    CustodyInput, NodeStorageState, ReplayDetected, append_custody, initial_storage, update_node_storage,
+)
 from app.infra.repositories.rejections_repo import insert_rejection
 
 
@@ -81,3 +83,26 @@ class RepositoryTests(unittest.IsolatedAsyncioTestCase):
             await insert_rejection(conn, batch_id=None, source_module=None, client_ip="127.0.0.1",
                                    cause="pow", http_code=422, hmac_key="test-key")
         self.assertEqual(conn.calls, [])
+
+    async def test_initial_storage_and_isolated_node_update(self):
+        item = entry()
+        storage = initial_storage(item.batch_id, "a" * 64, "b" * 64)
+        self.assertEqual(set(storage["nodes"]), {"n1", "n2", "n3"})
+        self.assertTrue(all(node["status"] == "pending" for node in storage["nodes"].values()))
+
+        class StorageConnection(FakeConnection):
+            async def execute(self, query, params=None):
+                self.calls.append((query, params))
+                if query.startswith("SELECT storage"):
+                    return Cursor((storage,))
+                return Cursor()
+
+        conn = StorageConnection()
+        state = NodeStorageState("ok", "version-a", "version-b", "a" * 64, "2026-01-01T00:00:00Z")
+        await update_node_storage(conn, item.batch_id, "n2", state)
+        self.assertIn("FOR UPDATE", conn.calls[0][0])
+        self.assertIn("jsonb_set", conn.calls[1][0])
+        self.assertEqual(conn.calls[1][1][0], "n2")
+        bad = NodeStorageState("ok", None, None, "b" * 64, "2026-01-01T00:00:00Z")
+        with self.assertRaises(ValueError):
+            await update_node_storage(conn, item.batch_id, "n2", bad)

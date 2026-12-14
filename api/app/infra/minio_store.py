@@ -10,11 +10,14 @@ import asyncio
 import hashlib
 import hmac
 import io
+import json
 import re
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from minio.error import S3Error
+
+from app import hklib
 
 
 Node = Literal["n1", "n2", "n3"]
@@ -135,3 +138,50 @@ async def restore_n1_from_n2(store: MinioStore, key: str, *, expected_sha256: st
     if not _digest(restored.data, expected_sha256):
         raise IntegrityMismatch("restored object hash mismatch")
     return ObjectWriteResult(version_id or restored.version_id, expected_sha256, False)
+
+
+async def read_manifest(store: MinioStore, *, node: Node, key: str, expected_sha256: str) -> dict[str, Any]:
+    """Lit le manifeste v1 et vérifie ses octets, ses feuilles et sa racine."""
+    obj = await read_object(store, node, key)
+    if not _digest(obj.data, expected_sha256):
+        raise IntegrityMismatch("manifest hash mismatch")
+    try:
+        manifest = json.loads(obj.data)
+        fields = {"format_version", "batch_id", "created_at", "source_module", "payload_hash", "merkle_root",
+                  "leaves", "object_sha256", "event_count", "key_fingerprint", "custody_hash"}
+        if not isinstance(manifest, dict) or manifest.keys() != fields or type(manifest["format_version"]) is not int or manifest["format_version"] != 1:
+            raise ValueError("invalid manifest")
+        leaves = manifest["leaves"]
+        if (not isinstance(leaves, list) or not 1 <= len(leaves) <= 500
+                or type(manifest["event_count"]) is not int or len(leaves) != manifest["event_count"]
+                or any(not isinstance(item, str) or not _HASH.fullmatch(item) for item in leaves)):
+            raise ValueError("invalid manifest leaves")
+        for name in ("payload_hash", "merkle_root", "object_sha256", "key_fingerprint", "custody_hash"):
+            if not isinstance(manifest[name], str) or not _HASH.fullmatch(manifest[name]):
+                raise ValueError("invalid manifest hash")
+        if not all(isinstance(manifest[name], str) and manifest[name] for name in ("batch_id", "created_at", "source_module")):
+            raise ValueError("invalid manifest metadata")
+        if hklib.merkle_root([bytes.fromhex(item) for item in leaves]) != manifest["merkle_root"]:
+            raise IntegrityMismatch("manifest Merkle root mismatch")
+        return manifest
+    except (json.JSONDecodeError, UnicodeDecodeError, TypeError, KeyError, ValueError, RecursionError):
+        raise ValueError("invalid manifest") from None
+
+
+async def read_archived_event(store: MinioStore, *, node: Node, key: str,
+                              expected_sha256: str, leaf_index: int) -> dict[str, Any]:
+    """Lit un événement de l'archive uniquement après vérification de ses octets."""
+    if type(leaf_index) is not int or leaf_index < 0:
+        raise ValueError("invalid leaf index")
+    obj = await read_object(store, node, key)
+    if not _digest(obj.data, expected_sha256):
+        raise IntegrityMismatch("archive hash mismatch")
+    try:
+        archive = json.loads(obj.data)
+        if (not isinstance(archive, dict) or type(archive.get("format_version")) is not int
+                or archive["format_version"] != 1 or not isinstance(archive.get("events"), list)
+                or leaf_index >= len(archive["events"]) or not isinstance(archive["events"][leaf_index], dict)):
+            raise ValueError("invalid archive")
+        return archive["events"][leaf_index]
+    except (json.JSONDecodeError, UnicodeDecodeError, TypeError, RecursionError):
+        raise ValueError("invalid archive") from None

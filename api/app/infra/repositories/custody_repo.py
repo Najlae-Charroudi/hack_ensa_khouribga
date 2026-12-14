@@ -34,6 +34,74 @@ class CustodyLink:
     current_hash: str
 
 
+@dataclass(frozen=True)
+class NodeStorageState:
+    status: str
+    version_id: str | None
+    manifest_version_id: str | None
+    sha256: str
+    synced_at: str | None
+
+
+class CustodyNotFound(Exception):
+    """Le lot recherché n'existe pas dans custody."""
+
+
+def initial_storage(batch_id: UUID, object_sha256: str, manifest_sha256: str) -> dict[str, Any]:
+    """Construit les métadonnées v1 avec les trois nœuds en attente."""
+    import re
+    if not all(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value, re.ASCII)
+               for value in (object_sha256, manifest_sha256)):
+        raise ValueError("invalid object hash")
+    key = f"batches/{batch_id}"
+    return {
+        "format_version": 1,
+        "object_key": f"{key}.json",
+        "manifest_key": f"{key}.manifest.json",
+        "object_sha256": object_sha256,
+        "manifest_sha256": manifest_sha256,
+        "nodes": {
+            node: {"status": "pending", "version_id": None, "manifest_version_id": None,
+                   "sha256": object_sha256, "synced_at": None}
+            for node in ("n1", "n2", "n3")
+        },
+    }
+
+
+async def set_initial_storage(conn: Any, batch_id: UUID, storage: dict[str, Any]) -> None:
+    """Initialise une custody fraîche dans la même transaction que son insertion."""
+    encoded = json.dumps(storage, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    cursor = await conn.execute(
+        "UPDATE custody SET storage = %s::jsonb WHERE batch_id = %s AND storage = '{}'::jsonb RETURNING batch_id",
+        (encoded, batch_id),
+    )
+    if await cursor.fetchone() is None:
+        raise CustodyNotFound("custody missing or storage already initialized")
+
+
+async def update_node_storage(conn: Any, batch_id: UUID, node: str, state: NodeStorageState) -> None:
+    """Met à jour un nœud sous verrou de ligne, sans toucher les autres."""
+    from dataclasses import asdict
+    if node not in ("n1", "n2", "n3") or state.status not in ("pending", "failed", "ok"):
+        raise ValueError("invalid node state")
+    cursor = await conn.execute("SELECT storage FROM custody WHERE batch_id = %s FOR UPDATE", (batch_id,))
+    row = await cursor.fetchone()
+    if row is None:
+        raise CustodyNotFound("custody missing")
+    storage = row[0]
+    if (not isinstance(storage, dict) or storage.get("format_version") != 1
+            or not isinstance(storage.get("nodes"), dict) or node not in storage["nodes"]
+            or state.sha256 != storage.get("object_sha256")):
+        raise ValueError("invalid storage metadata")
+    if state.status == "ok" and not state.synced_at:
+        raise ValueError("verified state requires sync timestamp")
+    encoded = json.dumps(asdict(state), separators=(",", ":"), allow_nan=False)
+    await conn.execute(
+        "UPDATE custody SET storage = jsonb_set(storage, ARRAY['nodes', %s], %s::jsonb, false) WHERE batch_id = %s",
+        (node, encoded, batch_id),
+    )
+
+
 async def append_custody(conn: Any, entry: CustodyInput) -> CustodyLink:
     """Vérifie le rejeu puis insère un maillon, sous verrou transactionnel.
 
