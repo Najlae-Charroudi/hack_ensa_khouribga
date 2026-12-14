@@ -27,6 +27,7 @@ def _serialize(value: dict[str, Any]) -> SerializedObject:
 def build_archive(
     *, batch_id: UUID, created_at: str, source_module: str, logs: list[dict[str, Any]],
     hmac_key: str, subject_keys: dict[str, bytes],
+    sanitized_events: list[tuple[dict[str, Any], dict[str, int]]] | None = None,
 ) -> tuple[SerializedObject, dict[str, int]]:
     """Construit une archive v1 chiffrée ; subject_keys indexé par pseudonyme.
 
@@ -41,8 +42,11 @@ def build_archive(
     totals = {kind: 0 for kind in ("token", "password", "cookie", "key")}
     archived = []
     ciphers: dict[str, Any] = {}
-    for event in logs:
-        sanitized, counts = sanitize_event(event, hmac_key)
+    if sanitized_events is None:
+        sanitized_events = [sanitize_event(event, hmac_key) for event in logs]
+    if len(sanitized_events) != len(logs):
+        raise ValueError("events and sanitized events must match")
+    for event, (sanitized, counts) in zip(logs, sanitized_events):
         for kind, count in counts.items():
             totals[kind] += count
         pseudo = sanitized["subject_pseudo"]

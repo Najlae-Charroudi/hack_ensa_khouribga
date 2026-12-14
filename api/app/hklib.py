@@ -161,7 +161,7 @@ def pseudonym(hmac_key: str, value: str, length: int = 16) -> str:
     cached = _PSEUDONYM_CACHE.get(cache_key)
     if cached is not None:
         return cached
-    result = hmac.new(hmac_key.encode("utf-8"), value.encode("utf-8"), hashlib.sha256).hexdigest()[:length]
+    result = hmac.digest(hmac_key.encode("utf-8"), value.encode("utf-8"), hashlib.sha256).hex()[:length]
     if len(_PSEUDONYM_CACHE) >= _PSEUDONYM_CACHE_MAX:
         _PSEUDONYM_CACHE.clear()
     _PSEUDONYM_CACHE[cache_key] = result

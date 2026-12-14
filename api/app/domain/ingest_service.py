@@ -17,7 +17,7 @@ from app import hklib
 from app.domain.archive import build_archive, build_manifest
 from app.domain.merkle import build_merkle_batch
 from app.domain.pow_window import PowWindow
-from app.domain.privacy_crypto import pseudonymize_subject
+from app.domain.privacy_crypto import sanitize_event
 from app.domain.validation import validate_before_replay
 from app.infra.repositories.custody_repo import (
     CustodyInput, ReplayDetected, append_custody, initial_storage, set_initial_storage,
@@ -85,11 +85,14 @@ async def ingest_batch(
     batch_id = UUID(batch["batch_id"])
     logs = batch["logs"]
     merkle = build_merkle_batch(logs)
+    # Nettoyage et pseudonymisation une seule fois par événement, réutilisés
+    # par l'archive et l'index (auparavant recalculés deux fois).
+    sanitized_events = [sanitize_event(event, hmac_key) for event in logs]
     try:
         async with pool.connection() as conn:
             async with conn.transaction():
                 # Ordre stable pour éviter les inversions lors de lots multi-sujets.
-                pseudos = sorted({pseudonymize_subject(event["subject_id"], hmac_key) for event in logs})
+                pseudos = sorted({cleaned["subject_pseudo"] for cleaned, _ in sanitized_events})
                 persisted_keys = await ensure_subject_keys(conn, pseudos, master_key=master_key)
                 # Une clé effacée n'est jamais recréée : les nouvelles données
                 # du sujet sont chiffrées par une clé jetable non persistée.
@@ -98,6 +101,7 @@ async def ingest_batch(
                 archive, redactions = build_archive(
                     batch_id=batch_id, created_at=batch["created_at"], source_module=batch["source_module"],
                     logs=logs, hmac_key=hmac_key, subject_keys=keys,
+                    sanitized_events=sanitized_events,
                 )
                 fingerprint = hklib.key_fingerprint(batch["public_key"])
                 # La difficulté de l'enveloppe est celle du vecteur custody ;
@@ -115,7 +119,8 @@ async def ingest_batch(
                 )
                 await set_initial_storage(conn, batch_id, initial_storage(batch_id, archive.sha256, manifest.sha256))
                 await insert_events(conn, batch_id=batch_id, received_at=received_at, logs=logs,
-                                    merkle=merkle, hmac_key=hmac_key)
+                                    merkle=merkle, hmac_key=hmac_key,
+                                    sanitized_events=sanitized_events)
                 await insert_staged_archive(conn, StagedArchive(
                     batch_id, archive.data, archive.sha256, manifest.data, manifest.sha256,
                 ))

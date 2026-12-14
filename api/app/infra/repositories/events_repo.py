@@ -13,6 +13,7 @@ from app.domain.privacy_crypto import sanitize_event
 async def insert_events(
     conn: Any, *, batch_id: UUID, received_at: datetime, logs: list[dict[str, Any]],
     merkle: MerkleBatch, hmac_key: str,
+    sanitized_events: list[tuple[dict[str, Any], dict[str, int]]] | None = None,
 ) -> dict[str, int]:
     """Insère les événements nettoyés sans commit ; retourne les redactions.
 
@@ -24,8 +25,11 @@ async def insert_events(
         raise ValueError("events and Merkle leaves must match")
     totals = {kind: 0 for kind in ("token", "password", "cookie", "key")}
     rows = []
-    for index, event in enumerate(logs):
-        cleaned, counts = sanitize_event(event, hmac_key)
+    if sanitized_events is None:
+        sanitized_events = [sanitize_event(event, hmac_key) for event in logs]
+    if len(sanitized_events) != len(logs):
+        raise ValueError("events and sanitized events must match")
+    for index, (cleaned, counts) in enumerate(sanitized_events):
         for kind, count in counts.items():
             totals[kind] += count
         rows.append((received_at, cleaned["log_id"], batch_id, cleaned["timestamp"],
