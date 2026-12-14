@@ -445,7 +445,7 @@ Règle: **un lot rejeté (validation métier) ne produit jamais d’objet MinIO 
 
 | État | Signification |
 |---|---|
-| `pending` | écriture à faire/rejouer |
+| `pending` | écriture en attente de réplication |
 | `ok` | objet+manifeste présents, hash vérifié |
 | `failed` | dernière tentative en échec (sera retentée) |
 
