@@ -55,6 +55,19 @@ class FakeMinioStore:
 
 
 class IntegrityServiceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_unreadable_n1_is_not_reported_as_complete(self):
+        row = {"seq": 1, "batch_id": "b1", "storage": {"n1": {"key": "missing", "sha256": "0" * 64}}}
+        async def fake_fetch(conn, limit=100):
+            return [row]
+        original = integrity_service.integrity_repo.fetch_custody_for_integrity
+        integrity_service.integrity_repo.fetch_custody_for_integrity = fake_fetch
+        try:
+            result = await integrity_service.verify_custody_rows(FakeConn(), minio_store=FakeMinioStore({}))
+        finally:
+            integrity_service.integrity_repo.fetch_custody_for_integrity = original
+        self.assertEqual(result["status"], "degraded")
+        self.assertEqual(result["checked"], 0)
+
     async def test_blocked_without_store(self):
         async def fake_fetch(conn, limit=100):
             return []

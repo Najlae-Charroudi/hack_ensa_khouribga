@@ -185,12 +185,13 @@ async def verify_custody_rows(
             "incidents": [],
         }
 
-    checked = corrupt = restored = 0
+    checked = corrupt = restored = problems = 0
     incidents: list[dict[str, Any]] = []
     for row in rows:
         storage = row.get("storage") if isinstance(row.get("storage"), dict) else {}
         objects = _node_objects(storage, "n1")
         if not objects:
+            problems += 1
             continue
 
         row_corrupt = False
@@ -270,11 +271,12 @@ async def verify_custody_rows(
         batch_id = str(row["batch_id"]) if row.get("batch_id") else ""
         if row_corrupt:
             corrupt += 1
-            if not row_restore_failed:
+            if not row_restore_failed and row_io_errors == 0 and row_verified == len(objects):
                 restored += 1
                 await conn.execute("UPDATE custody SET integrity_status='restored', last_verified_at=now() WHERE seq=%s", (row["seq"],))
                 await _update_node_state(conn, batch_id=batch_id, node="n1", status="ok", archive_sha256=archive_sha, version_id=restored_versions["archive"], manifest_version_id=restored_versions["manifest"], existing=existing_node)
             else:
+                problems += 1
                 await conn.execute("UPDATE custody SET integrity_status='corrupt', last_verified_at=now() WHERE seq=%s", (row["seq"],))
                 await _update_node_state(conn, batch_id=batch_id, node="n1", status="failed", archive_sha256=archive_sha, version_id=restored_versions["archive"], manifest_version_id=restored_versions["manifest"], existing=existing_node)
         elif row_verified == len(objects) and row_io_errors == 0:
@@ -285,5 +287,8 @@ async def verify_custody_rows(
                     restored_versions[obj["kind"]] = str(obj["version_id"])
             await _update_node_state(conn, batch_id=batch_id, node="n1", status="ok", archive_sha256=archive_sha, version_id=restored_versions["archive"], manifest_version_id=restored_versions["manifest"], existing=existing_node)
         # partial I/O: do not overwrite status
+        if row_io_errors:
+            problems += 1
 
-    return {"status": "ok", "checked": checked, "corrupt": corrupt, "restored": restored, "incidents": incidents}
+    return {"status": "degraded" if problems else "ok", "checked": checked, "corrupt": corrupt,
+            "restored": restored, "incomplete": problems, "incidents": incidents}

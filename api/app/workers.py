@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import time
 from datetime import datetime, timezone
 from typing import Any
 
@@ -102,7 +103,12 @@ async def run_replication_once(app: Any, *, limit: int = 20) -> dict[str, Any]:
                         continue
                     try:
                         arch_res = await _call_store(store, "put_object_idempotent", node, object_key, staged.archive_bytes, expected_sha256=object_sha)
+                        metrics = getattr(app.state, "metrics", None)
+                        if metrics is not None and not getattr(arch_res, "already_present", False):
+                            metrics.replication_writes.labels(node=node, result="ok").inc()
                         man_res = await _call_store(store, "put_object_idempotent", node, manifest_key, staged.manifest_bytes, expected_sha256=manifest_sha)
+                        if metrics is not None and not getattr(man_res, "already_present", False):
+                            metrics.replication_writes.labels(node=node, result="ok").inc()
                         state = NodeStorageState(
                             status="ok",
                             version_id=_result_version_id(arch_res),
@@ -115,6 +121,9 @@ async def run_replication_once(app: Any, *, limit: int = 20) -> dict[str, Any]:
                                 await update_node_storage(conn, batch_id, node, state)
                     except Exception:
                         all_ok = False
+                        metrics = getattr(app.state, "metrics", None)
+                        if metrics is not None:
+                            metrics.replication_writes.labels(node=node, result="failed").inc()
                         try:
                             failed_state = NodeStorageState(
                                 status="failed",
@@ -150,11 +159,24 @@ async def integrity_worker(app: Any, *, interval_seconds: int = 10) -> None:
     """Periodic integrity verification worker."""
     while True:
         try:
+            started = time.perf_counter()
             minio_store = getattr(app.state, "minio_store", None)
             pool = app.state.db
             async with pool.connection() as conn:
                 async with conn.transaction():
-                    await verify_custody_rows(conn, minio_store=minio_store, limit=100)
+                    report = await verify_custody_rows(conn, minio_store=minio_store, limit=100)
+            metrics = getattr(app.state, "metrics", None)
+            if metrics is not None and report.get("status") in ("ok", "degraded"):
+                metrics.integrity_verification_seconds.observe(time.perf_counter() - started)
+                if report["status"] == "ok":
+                    metrics.integrity_last_verification.set(time.time())
+                metrics.integrity_objects_verified.inc(report.get("checked", 0))
+                for incident in report.get("incidents", []):
+                    metrics.integrity_incidents.inc()
+                    metrics.audit_entries.labels(action="integrity_incident", result="detected").inc()
+                    if incident.get("status") == "restored":
+                        metrics.restorations.labels(source="n2", target="n1").inc()
+                        metrics.audit_entries.labels(action="integrity_restore", result="success").inc()
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -162,21 +184,36 @@ async def integrity_worker(app: Any, *, interval_seconds: int = 10) -> None:
         await asyncio.sleep(interval_seconds)
 
 
-async def replication_worker(app: Any, *, interval_seconds: int = 10) -> None:
-    """Periodic replication worker (N1/N2/N3)."""
+async def replication_worker(app: Any, *, interval_seconds: int = 1) -> None:
+    """Réveille immédiatement après ingestion, avec retry périodique durable."""
+    wakeup = getattr(app.state, "replication_wakeup", None)
     while True:
         try:
-            await run_replication_once(app, limit=20)
+            if wakeup is not None:
+                wakeup.clear()
+            report = await run_replication_once(app, limit=20)
+            # Ne pas plafonner artificiellement un backlog sain à 20 lots/s.
+            # En cas d'échec, conserver une pause pour éviter une boucle active.
+            if (report.get("examined", 0) >= 20 and report.get("failed", 0) == 0
+                    and report.get("pending", 0) == 0 and report.get("replicated", 0) > 0):
+                continue
         except asyncio.CancelledError:
             raise
         except Exception:
             pass
-        await asyncio.sleep(interval_seconds)
+        if wakeup is None:
+            await asyncio.sleep(interval_seconds)
+        else:
+            try:
+                await asyncio.wait_for(wakeup.wait(), timeout=interval_seconds)
+            except asyncio.TimeoutError:
+                pass
 
 
 def start_workers(app: Any) -> list[asyncio.Task]:
     settings = getattr(app.state, "settings", None)
     interval = getattr(settings, "integrity_interval_s", 10)
+    app.state.replication_wakeup = asyncio.Event()
     tasks = [
         asyncio.create_task(integrity_worker(app, interval_seconds=interval), name="hk-integrity-worker"),
         asyncio.create_task(replication_worker(app, interval_seconds=interval), name="hk-replication-worker"),

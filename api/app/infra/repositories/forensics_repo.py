@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 from uuid import UUID
+import re
 
 
 def _parse_query(q: str) -> dict[str, str]:
@@ -36,24 +37,41 @@ def _parse_query(q: str) -> dict[str, str]:
 
 
 async def search_events(conn, *, q: str, limit: int, offset: int) -> tuple[list[dict[str, Any]], int]:
-    filters = _parse_query(q)
     where = []
     params: list[Any] = []
-    for k, v in filters.items():
-        where.append(f"{k} = %s")
-        params.append(v)
-    # If query was non-empty but unparsable, return no rows (safe default).
-    if q.strip() and not filters:
+    value = (q or "").strip()
+    if not value:
         return [], 0
+    try:
+        identifier = str(UUID(value))
+    except ValueError:
+        identifier = None
+    if identifier is not None:
+        where.append("(log_id = %s OR batch_id = %s)")
+        params.extend((identifier, identifier))
+    elif re.fullmatch(r"[0-9a-f]{16}", value):
+        where.append("(src_ip_pseudo = %s OR dst_ip_pseudo = %s)")
+        params.extend((value, value))
+    elif re.fullmatch(r"[0-9a-f]{64}", value):
+        where.append("(leaf_hash = %s OR batch_id IN (SELECT batch_id FROM custody "
+                     "WHERE payload_hash = %s OR merkle_root = %s OR current_hash = %s))")
+        params.extend((value, value, value, value))
+    else:
+        filters = _parse_query(value)
+        if not filters:
+            return [], 0
+        for k, v in filters.items():
+            where.append(f"{k} = %s")
+            params.append(v)
     where_sql = ("WHERE " + " AND ".join(where)) if where else ""
     async with conn.cursor() as cur:
-        await cur.execute(f"SELECT COUNT(*) FROM events {where_sql}", tuple(params))
+        await cur.execute(f"SELECT COUNT(*) FROM archive_event_index {where_sql}", tuple(params))
         total = int((await cur.fetchone())[0])
         await cur.execute(
             f"""
             SELECT log_id, batch_id, event_ts, source_type, source_node, src_ip_pseudo, dst_ip_pseudo,
                    subject_pseudo, actor_pseudo, action, status, event_type, content_masked, leaf_index, leaf_hash
-            FROM events
+            FROM archive_event_index
             {where_sql}
             ORDER BY received_at DESC, log_id ASC
             LIMIT %s OFFSET %s
@@ -93,7 +111,7 @@ async def get_custody(conn, batch_id: str) -> dict[str, Any] | None:
 async def get_batch_leaves(conn, batch_id: str) -> list[str]:
     async with conn.cursor() as cur:
         await cur.execute(
-            "SELECT leaf_hash FROM events WHERE batch_id = %s ORDER BY leaf_index ASC",
+            "SELECT leaf_hash FROM archive_event_index WHERE batch_id = %s ORDER BY leaf_index ASC",
             (batch_id,),
         )
         rows = await cur.fetchall()

@@ -187,6 +187,13 @@ async def search_forensics(
         elif lk == "x-hk-reason":
             reason = v
 
+    # Les en-têtes sont des données libres non fiables et peuvent contenir des
+    # PII/secrets. Ne pas les recopier tels quels dans le journal persistant.
+    audit_role = "investigator" if role == "investigator" else None
+    audit_case = (hklib.pseudonym(settings.hmac_key, case_id, 16)
+                  if case_id and getattr(settings, "hmac_key", "") else None)
+    audit_reason = "[REDACTED]" if reason else None
+
     def deny(status: int, detail: str, deny_reason: str | None, mode: str = "masked"):
         return ForensicsError(
             status,
@@ -195,9 +202,9 @@ async def search_forensics(
             audit={
                 "action": "forensic_denied",
                 "result": "denied",
-                "role": role,
-                "case_id": case_id,
-                "reason": reason,
+                "role": audit_role,
+                "case_id": audit_case,
+                "reason": audit_reason,
                 "details": _safe_details(endpoint="/forensics/search", http_status=status, query=q, mode=mode) | {"cause": deny_reason},
             },
         )
@@ -212,7 +219,8 @@ async def search_forensics(
 
     if page < 1:
         raise deny(400, "page must be >= 1", "export", mode="masked")
-    lim = validate_export_limit(limit=page_size, offset=(page - 1) * page_size, max_limit=100)
+    # Une pagination sans borne permettrait de reconstituer un export massif.
+    lim = validate_export_limit(limit=page_size, offset=(page - 1) * page_size, max_limit=100, max_total_window=1000)
     if not lim.ok:
         raise deny(lim.http_status, lim.detail, lim.reason, mode="masked")
 
@@ -271,9 +279,9 @@ async def search_forensics(
     audit = {
         "action": "forensic_search",
         "result": "success",
-        "role": role,
-        "case_id": case_id,
-        "reason": reason,
+        "role": audit_role,
+        "case_id": audit_case,
+        "reason": audit_reason,
         "details": _safe_details(endpoint="/forensics/search", http_status=200, query=q, result_count=len(items), mode=("decrypted" if wants_decrypt else "masked")),
     }
     return {"response": response, "audit": audit}

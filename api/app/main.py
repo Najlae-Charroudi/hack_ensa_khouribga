@@ -32,10 +32,15 @@ from fastapi.responses import JSONResponse, Response
 from minio import Minio
 from prometheus_client import CONTENT_TYPE_LATEST, Counter, Gauge, Histogram, generate_latest
 from psycopg_pool import AsyncConnectionPool
+from urllib3 import PoolManager, Timeout
 
 from app.domain.ingest_service import ingest_batch as ingest_batch_service
 from app.domain.pow_window import PowWindow
+from app.domain.storage_service import replication_stats, storage_status as collect_storage_status
+from app.domain.audit_chain import build_audit_payload, compute_audit_hash
+from app.domain.integrity_logic import verify_custody_chain
 from app.infra.minio_store import MinioStore
+from app.infra.repositories.forensics_repo import list_custody_chain
 from app.routes import audit, forensics, integrity, privacy
 from app.workers import start_workers, stop_workers
 
@@ -190,6 +195,10 @@ async def db_watch(app: FastAPI) -> None:
             metrics.privacy_subjects.labels(state="active").set(active)
             metrics.privacy_subjects.labels(state="erased").set(erased)
             metrics.integrity_incidents_open.set(open_incidents)
+            replication = await replication_stats(app.state.db)
+            for node in NODES:
+                metrics.replication_pending.labels(node=node).set(replication[node]["pending"])
+                metrics.replication_lag.labels(node=node).set(replication[node]["lag"])
         except Exception:  # noqa: BLE001 - la base peut redémarrer ; on réessaie
             pass
         await asyncio.sleep(10)
@@ -204,6 +213,45 @@ async def pow_watch(app: FastAPI) -> None:
         await asyncio.sleep(0.5)
 
 
+def _verify_audit_rows(rows: list[tuple]) -> bool:
+    """Recalcule sur le contenu réellement relu de PostgreSQL."""
+    previous = "0" * 64
+    try:
+        for at, action, role, case_id, reason, result, details, stored_previous, stored_current in rows:
+            if stored_previous != previous:
+                return False
+            payload = build_audit_payload(at=at, action=action, role=role, case_id=case_id,
+                                          reason=reason, result=result, details=details)
+            if compute_audit_hash(previous, payload) != stored_current:
+                return False
+            previous = stored_current
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
+async def chain_watch(app: FastAPI) -> None:
+    """Ne publie une validité qu'après un recalcul complet des deux chaînes."""
+    while True:
+        try:
+            async with app.state.db.connection(timeout=2) as conn:
+                custody = await list_custody_chain(conn)
+                cur = await conn.execute(
+                    "SELECT at, action, role, case_id, reason, result, details, previous_hash, current_hash "
+                    "FROM audit_log ORDER BY seq ASC"
+                )
+                audit = await cur.fetchall()
+            custody_valid, audit_valid = await asyncio.gather(
+                asyncio.to_thread(verify_custody_chain, custody), asyncio.to_thread(_verify_audit_rows, audit),
+            )
+            metrics.chain_valid.labels(chain="custody").set(int(custody_valid))
+            metrics.chain_valid.labels(chain="audit").set(int(audit_valid))
+        except Exception:
+            # Une DB inaccessible ne signifie ni chaîne valide ni invalide.
+            pass
+        await asyncio.sleep(10)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     settings = Settings()
@@ -212,13 +260,15 @@ async def lifespan(app: FastAPI):
     app.state.db = AsyncConnectionPool(settings.db_dsn, min_size=2, max_size=10, open=False)
     await app.state.db.open(wait=False)
     app.state.minio = {
-        node: Minio(MINIO_HOSTS[node], access_key=settings.minio_user, secret_key=settings.minio_password, secure=False)
+        node: Minio(MINIO_HOSTS[node], access_key=settings.minio_user, secret_key=settings.minio_password, secure=False,
+                    http_client=PoolManager(timeout=Timeout(connect=1, read=2), retries=False))
         for node in NODES
     }
-    app.state.minio_store = MinioStore(app.state.minio)
+    app.state.minio_store = MinioStore(app.state.minio, bucket=BUCKET)
+    app.state.metrics = metrics
     _init_label_sets()
     watchers = [asyncio.create_task(storage_watch(app)), asyncio.create_task(db_watch(app)),
-                asyncio.create_task(pow_watch(app))]
+                asyncio.create_task(pow_watch(app)), asyncio.create_task(chain_watch(app))]
     start_workers(app)
     yield
     await stop_workers(app)
@@ -311,6 +361,9 @@ async def ingest_batch(request: Request):
         metrics.ingestion_seconds.observe(time.perf_counter() - start)
         for kind, amount in outcome.redactions.items():
             metrics.secret_redactions.labels(kind=kind).inc(amount)
+        wakeup = getattr(request.app.state, "replication_wakeup", None)
+        if wakeup is not None:
+            wakeup.set()
         return JSONResponse({"status": "pending", "batch_id": str(outcome.batch_id)}, status_code=202)
     except Exception:
         # Ne pas journaliser l'exception ou des valeurs issues du lot.
@@ -318,5 +371,8 @@ async def ingest_batch(request: Request):
 
 
 @app.get("/storage/status")
-async def storage_status():
-    return todo("partie 3")
+async def storage_status(request: Request):
+    try:
+        return await collect_storage_status(request.app.state.db, request.app.state.minio, bucket=BUCKET)
+    except Exception:
+        return JSONResponse({"detail": "storage status unavailable"}, status_code=503)
