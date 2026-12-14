@@ -172,8 +172,8 @@ HK2026_<team>/                          # Copie de KIT/socle (creer-equipe.py), 
 ├── .gitignore                          # OFFICIEL - conserver
 ├── .env.example                        # OFFICIEL - conserver (HK_* exacts)
 ├── docker-compose.yml                  # OFFICIEL - conserver (ajout mineur seulement si indispensable)
-├── README.md                           # À compléter (équipe)
-├── PREUVES.md                          # À compléter (équipe)
+├── README.md                           # Documentation de l'équipe
+├── PREUVES.md                          # Preuves constatées par l'équipe
 ├── preuves/                            # Captures/exports SQL/preuves
 ├── api/
 │   ├── Dockerfile                      # OFFICIEL - conserver (offline wheels)

@@ -191,8 +191,8 @@ HK2026_<team>/                         # copie de KIT/socle
 ├── .gitignore                         # OFFICIEL conserver
 ├── .env.example                       # OFFICIEL conserver (noms HK_* exacts)
 ├── docker-compose.yml                 # OFFICIEL conserver (labels/budget/ports)
-├── README.md                          # À compléter
-├── PREUVES.md                         # À compléter
+├── README.md                          # Documentation de l'équipe
+├── PREUVES.md                         # Preuves constatées par l'équipe
 ├── preuves/                           # captures/exports/preuves
 ├── api/
 │   ├── Dockerfile                     # OFFICIEL conserver
