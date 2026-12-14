@@ -1,1 +1,3 @@
-"""Adaptateurs d'infrastructure de l'application."""
+"""Adaptateurs d’infrastructure de l’application."""
+
+from . import repositories

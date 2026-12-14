@@ -15,7 +15,7 @@ from app.domain.pow_window import PowWindow
 from app.domain.validation import ValidationResult
 from app.infra.repositories.custody_repo import CustodyLink, ReplayDetected
 from app.infra.repositories.subject_keys_repo import SubjectKeyErased
-from test_validation_structure import batch_fixture
+from tests.test_validation_structure import batch_fixture
 
 
 class Pool:

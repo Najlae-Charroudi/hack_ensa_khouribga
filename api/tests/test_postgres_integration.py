@@ -26,7 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app import hklib
 from app.domain.ingest_service import ingest_batch
 from app.domain.pow_window import PowWindow
-from test_validation_structure import batch_fixture
+from tests.test_validation_structure import batch_fixture
 
 
 DSN = os.environ.get("HK_TEST_DB_DSN")
@@ -149,6 +149,50 @@ async def _run_ingest_concurrent_replay():
             assert json.loads(response.body)["status"] == "pending"
             response = await ingest_route(make_request())
             assert response.status_code == 409
+
+            # Optionnel : exercice réel du worker avec trois serveurs MinIO
+            # jetables ; le test PostgreSQL seul reste utilisable séparément.
+            hosts = [os.environ.get(f"HK_TEST_MINIO_{node}") for node in ("N1", "N2", "N3")]
+            if all(hosts):
+                from minio import Minio
+                from minio.commonconfig import COMPLIANCE, ENABLED
+                from minio.objectlockconfig import DAYS, ObjectLockConfig
+                from minio.versioningconfig import VersioningConfig
+                from app.infra.minio_store import MinioStore
+                from app.workers import run_replication_once
+                user, password = os.environ["HK_TEST_MINIO_USER"], os.environ["HK_TEST_MINIO_PASSWORD"]
+                bucket = "logs-" + uuid.uuid4().hex
+                clients = {node: Minio(host, access_key=user, secret_key=password, secure=False)
+                           for node, host in zip(("n1", "n2", "n3"), hosts)}
+                clients["n1"].make_bucket(bucket)
+                clients["n1"].set_bucket_versioning(bucket, VersioningConfig(ENABLED))
+                for node in ("n2", "n3"):
+                    clients[node].make_bucket(bucket, object_lock=True)
+                    clients[node].set_object_lock_config(bucket, ObjectLockConfig(COMPLIANCE, 1, DAYS))
+                app.state.minio_store = MinioStore(clients, bucket=bucket)
+                report = await run_replication_once(app, limit=20)
+                assert report["replicated"] == 6, report
+                assert report["failed"] == 0, report
+                async with pool.connection() as check:
+                    assert (await (await check.execute("SELECT count(*) FROM archive_staging")).fetchone())[0] == 0
+                    storages = await (await check.execute("SELECT storage FROM custody")).fetchall()
+                    for (storage,) in storages:
+                        assert all(storage["nodes"][node]["status"] == "ok" for node in ("n1", "n2", "n3"))
+                # Modifier la version courante N1, puis vérifier la détection
+                # et la restauration depuis N2, pas depuis une ancienne version N1.
+                import io
+                from app.domain.integrity_service import verify_custody_rows
+                from app.infra.minio_store import verify_object
+                storage = storages[0][0]
+                corrupt = b"corrupted archive"
+                clients["n1"].put_object(bucket, storage["object_key"], io.BytesIO(corrupt), len(corrupt))
+                async with pool.connection() as check:
+                    async with check.transaction():
+                        integrity = await verify_custody_rows(check, minio_store=app.state.minio_store, limit=100)
+                assert integrity["corrupt"] == 1, integrity
+                assert integrity["restored"] == 1, integrity
+                assert await verify_object(app.state.minio_store, "n1", storage["object_key"],
+                                           expected_sha256=storage["object_sha256"])
         finally:
             await pool.close()
     finally:

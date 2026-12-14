@@ -14,7 +14,7 @@ from app.infra.minio_store import (
 )
 from app.domain.archive import build_manifest
 from app.domain.merkle import build_merkle_batch
-from test_validation_structure import batch_fixture
+from tests.test_validation_structure import batch_fixture
 from uuid import UUID
 import json
 

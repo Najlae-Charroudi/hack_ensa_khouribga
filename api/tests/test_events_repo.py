@@ -9,7 +9,7 @@ from uuid import UUID
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app.domain.merkle import MerkleBatch, build_merkle_batch
 from app.infra.repositories.events_repo import insert_events
-from test_validation_structure import batch_fixture
+from tests.test_validation_structure import batch_fixture
 
 
 class Cursor:

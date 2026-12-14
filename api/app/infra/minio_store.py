@@ -58,6 +58,18 @@ class MinioStore:
     clients: dict[str, Any] = field(repr=False)
     bucket: str = "logs"
 
+    async def read_object(self, node: Node, key: str, *, version_id: str | None = None) -> StoredObject:
+        return await read_object(self, node, key, version_id=version_id)
+
+    async def put_object_idempotent(self, node: Node, key: str, data: bytes, *, expected_sha256: str) -> ObjectWriteResult:
+        return await put_object_idempotent(self, node, key, data, expected_sha256=expected_sha256)
+
+    async def verify_object(self, node: Node, key: str, *, expected_sha256: str, version_id: str | None = None) -> bool:
+        return await verify_object(self, node, key, expected_sha256=expected_sha256, version_id=version_id)
+
+    async def restore_n1_from_n2(self, key: str, *, expected_sha256: str) -> ObjectWriteResult:
+        return await restore_n1_from_n2(self, key, expected_sha256=expected_sha256)
+
 
 def _validate(store: MinioStore, node: str, key: str) -> None:
     if node not in ("n1", "n2", "n3") or node not in store.clients or not isinstance(key, str) or not key:

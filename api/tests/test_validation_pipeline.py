@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app import hklib
 from app.domain.pow_window import PowWindow
 from app.domain.validation import validate_before_replay
-from test_validation_structure import batch_fixture
+from tests.test_validation_structure import batch_fixture
 
 
 class ValidationPipelineTests(unittest.IsolatedAsyncioTestCase):

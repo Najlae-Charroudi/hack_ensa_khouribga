@@ -8,7 +8,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app import hklib
 from app.domain.merkle import MerkleBatch, build_merkle_batch, build_merkle_proof
-from test_validation_structure import batch_fixture
+from tests.test_validation_structure import batch_fixture
 
 
 class MerkleDomainTests(unittest.TestCase):

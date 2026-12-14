@@ -13,7 +13,7 @@ from app.domain.privacy_crypto import (
     CryptoAuthenticationError, decrypt_sensitive_fields, encrypt_sensitive_fields,
     pseudonymize_subject, redact_secrets, sanitize_event, unwrap_subject_key, wrap_subject_key,
 )
-from test_validation_structure import batch_fixture
+from tests.test_validation_structure import batch_fixture
 
 
 class PrivacyTests(unittest.TestCase):

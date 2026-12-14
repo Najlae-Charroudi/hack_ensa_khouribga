@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app.domain.archive import build_archive, build_manifest
 from app.domain.merkle import build_merkle_batch
 from app.domain.privacy_crypto import decrypt_sensitive_fields, pseudonymize_subject
-from test_validation_structure import batch_fixture
+from tests.test_validation_structure import batch_fixture
 
 
 class ArchiveTests(unittest.TestCase):

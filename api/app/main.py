@@ -35,6 +35,9 @@ from psycopg_pool import AsyncConnectionPool
 
 from app.domain.ingest_service import ingest_batch as ingest_batch_service
 from app.domain.pow_window import PowWindow
+from app.infra.minio_store import MinioStore
+from app.routes import audit, forensics, integrity, privacy
+from app.workers import start_workers, stop_workers
 
 BUCKET = "logs"
 NODES = ("n1", "n2", "n3")
@@ -212,17 +215,23 @@ async def lifespan(app: FastAPI):
         node: Minio(MINIO_HOSTS[node], access_key=settings.minio_user, secret_key=settings.minio_password, secure=False)
         for node in NODES
     }
+    app.state.minio_store = MinioStore(app.state.minio)
     _init_label_sets()
     watchers = [asyncio.create_task(storage_watch(app)), asyncio.create_task(db_watch(app)),
                 asyncio.create_task(pow_watch(app))]
-    # À vous : démarrer ici vos tâches de fond (vérificateur d'intégrité, réplication...).
+    start_workers(app)
     yield
+    await stop_workers(app)
     for watcher in watchers:
         watcher.cancel()
     await app.state.db.close()
 
 
 app = FastAPI(title="HK 2026 - Chronique de confiance", lifespan=lifespan)
+app.include_router(integrity.router)
+app.include_router(forensics.router)
+app.include_router(privacy.router)
+app.include_router(audit.router)
 
 
 @app.middleware("http")
@@ -311,33 +320,3 @@ async def ingest_batch(request: Request):
 @app.get("/storage/status")
 async def storage_status():
     return todo("partie 3")
-
-
-@app.get("/integrity/status")
-async def integrity_status():
-    return todo("partie 4")
-
-
-@app.post("/integrity/verify")
-async def integrity_verify():
-    return todo("partie 4")
-
-
-@app.get("/forensics/search")
-async def forensics_search():
-    return todo("partie 5")
-
-
-@app.post("/privacy/erase/{subject_id}")
-async def privacy_erase(subject_id: str):
-    return todo("partie 5")
-
-
-@app.get("/privacy/status/{subject_id}")
-async def privacy_status(subject_id: str):
-    return todo("partie 5")
-
-
-@app.get("/audit/access")
-async def audit_access():
-    return todo("partie 5")
