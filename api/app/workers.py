@@ -95,13 +95,23 @@ async def run_replication_once(app: Any, *, limit: int = 20) -> dict[str, Any]:
                 nodes = storage.get("nodes") if isinstance(storage.get("nodes"), dict) else {}
 
                 all_ok = True
+                deferred = False
                 for node in ("n1", "n2", "n3"):
                     node_state = nodes.get(node) if isinstance(nodes, dict) else None
                     node_state = node_state if isinstance(node_state, dict) else {}
                     # Skip nodes already fully ok
                     if node_state.get("status") == "ok":
                         continue
+                    health = getattr(app.state, "storage_health", {})
+                    if health.get(node) is False:
+                        # Nœud encore en panne : ne pas bloquer N1/N3 ni
+                        # marteler des tentatives d'écriture vouées à échouer.
+                        all_ok = False
+                        deferred = True
+                        continue
                     try:
+                        async with acquired.connection.transaction():
+                            await acquired.assert_held()
                         arch_res = await _call_store(store, "put_object_idempotent", node, object_key, staged.archive_bytes, expected_sha256=object_sha)
                         metrics = getattr(app.state, "metrics", None)
                         if metrics is not None and not getattr(arch_res, "already_present", False):
@@ -116,9 +126,9 @@ async def run_replication_once(app: Any, *, limit: int = 20) -> dict[str, Any]:
                             sha256=object_sha,
                             synced_at=_utc_now_iso(),
                         )
-                        async with pool.connection() as conn:
-                            async with conn.transaction():
-                                await update_node_storage(conn, batch_id, node, state)
+                        async with acquired.connection.transaction():
+                            await acquired.assert_held()
+                            await update_node_storage(acquired.connection, batch_id, node, state)
                     except Exception:
                         all_ok = False
                         metrics = getattr(app.state, "metrics", None)
@@ -132,18 +142,20 @@ async def run_replication_once(app: Any, *, limit: int = 20) -> dict[str, Any]:
                                 sha256=object_sha,
                                 synced_at=node_state.get("synced_at"),
                             )
-                            async with pool.connection() as conn:
-                                async with conn.transaction():
-                                    await update_node_storage(conn, batch_id, node, failed_state)
+                            async with acquired.connection.transaction():
+                                await acquired.assert_held()
+                                await update_node_storage(acquired.connection, batch_id, node, failed_state)
                         except Exception:
                             pass
 
                 # Delete staging only when custody confirms 3 nodes ok (repo checks under lock/tx).
-                async with pool.connection() as conn:
-                    async with conn.transaction():
-                        deleted = await staging_repo.delete_staging_if_replicated(conn, batch_id)
+                async with acquired.connection.transaction():
+                    await acquired.assert_held()
+                    deleted = await staging_repo.delete_staging_if_replicated(acquired.connection, batch_id)
                 if deleted:
                     replicated += 1
+                elif deferred:
+                    pending += 1
                 elif all_ok:
                     # all puts succeeded but delete condition not observed; treat as pending
                     pending += 1
@@ -188,6 +200,7 @@ async def replication_worker(app: Any, *, interval_seconds: int = 1) -> None:
     """Réveille immédiatement après ingestion, avec retry périodique durable."""
     wakeup = getattr(app.state, "replication_wakeup", None)
     while True:
+        report: dict[str, Any] = {}
         try:
             if wakeup is not None:
                 wakeup.clear()
@@ -201,11 +214,14 @@ async def replication_worker(app: Any, *, interval_seconds: int = 1) -> None:
             raise
         except Exception:
             pass
+        # Un arriéré en attente (nœud momentanément indisponible) est réessayé
+        # rapidement pour respecter le rattrapage après retour du nœud.
+        delay = 1 if (report.get("pending") or report.get("failed")) else interval_seconds
         if wakeup is None:
-            await asyncio.sleep(interval_seconds)
+            await asyncio.sleep(delay)
         else:
             try:
-                await asyncio.wait_for(wakeup.wait(), timeout=interval_seconds)
+                await asyncio.wait_for(wakeup.wait(), timeout=delay)
             except asyncio.TimeoutError:
                 pass
 

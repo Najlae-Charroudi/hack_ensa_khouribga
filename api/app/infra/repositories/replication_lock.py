@@ -3,12 +3,36 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
-from typing import Any, AsyncIterator
+from dataclasses import dataclass, field
+from typing import Any, AsyncIterator, Literal
 from uuid import UUID
 
 
+class ReplicationLockLost(Exception):
+    """Le verrou de session n'est plus détenu ; aucun état ne doit être confirmé."""
+
+
+@dataclass(frozen=True)
+class ReplicationLease:
+    connection: Any = field(repr=False)
+    key: str
+
+    async def assert_held(self) -> None:
+        """Vérifie la propriété du verrou dans la transaction appelante."""
+        cursor = await self.connection.execute(
+            "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' "
+            "AND pid = pg_backend_pid() AND granted AND objsubid = 1 "
+            "AND classid::bigint = ((hashtextextended(%s, 0) >> 32) & 4294967295) "
+            "AND objid::bigint = (hashtextextended(%s, 0) & 4294967295))",
+            (self.key, self.key),
+        )
+        row = await cursor.fetchone()
+        if not row or row[0] is not True:
+            raise ReplicationLockLost("replication lock is no longer held")
+
+
 @asynccontextmanager
-async def try_replication_lock(pool: Any, batch_id: UUID) -> AsyncIterator[bool]:
+async def try_replication_lock(pool: Any, batch_id: UUID) -> AsyncIterator[ReplicationLease | Literal[False]]:
     """Réserve une connexion pendant les écritures, sans transaction ouverte.
 
     L'appelant ne doit pas écrire si le verrou n'est pas acquis. Une perte de
@@ -30,7 +54,7 @@ async def try_replication_lock(pool: Any, batch_id: UUID) -> AsyncIterator[bool]
         # Un verrou de session survit au commit ; aucune transaction SQL ne
         # doit rester ouverte durant les appels MinIO de l'appelant.
         await conn.commit()
-        yield acquired
+        yield ReplicationLease(conn, f"hk-replication:{batch_id}") if acquired else False
         reusable = True
     finally:
         if acquired:

@@ -2,6 +2,17 @@
 
 Cochez un point (`- [x]`) seulement quand vous l'avez **constaté**, et écrivez sa preuve juste en dessous : commande lancée et résultat, requête SQL, capture (fichier dans `preuves/`). Le jury refait les mêmes vérifications.
 
+## Observations provisoires — environnement de développement
+
+Ces observations ne remplacent pas les épreuves du jury : l'image MinIO officielle était indisponible et a été remplacée uniquement pour ces tests par une image MinIO locale. Les cases ci-dessous restent non cochées tant que leurs conditions complètes n'ont pas été démontrées.
+
+- Build de l'API avec `docker compose build --pull=false` : réussi avec l'image Python officielle et les roues locales. La connexion réseau de la machine n'a pas été coupée ; ce n'est donc pas encore le test offline décisif.
+- Plateforme de développement isolée : `/health` a répondu `healthy` avec `hot`, `n1`, `n2` et `n3` ; le validateur public de structure et d'API en fonctionnement a donné `PASS`. Grafana a répondu `database: ok`.
+- Tests d'intégration : sur l'image TimescaleDB officielle et trois MinIO locaux temporaires, ingestion, staging, réplication, corruption d'archive et de manifeste N1 puis restauration depuis N2, recherche après suppression hot, effacement et course entre ingestion/effacement ont été exercés. Ils ne prouvent pas les délais du jury.
+- Premier essai de charge à 500 événements/s visés, lots de 100 : 25 réponses `202`, environ 143 événements/s obtenus et p99 client de 2,2 s. Après une première optimisation des accès aux clés, un autre essai a obtenu environ 475 événements/s, sans timeout, avec p99 client de 903 ms. Ces essais distincts restent loin du seuil jury de 15 000 événements/s et 50 ms ; de nouvelles optimisations et mesures sont nécessaires.
+- Essai suivant à 1 500 événements/s visés pendant 10 s, lots de 500, quatre clients : avant regroupement des écritures, 22 réponses `202` et huit expirations client ; les 30 lots ont été constatés ensuite dans PostgreSQL. Après regroupement des écritures, un nouvel essai distinct a produit 30 réponses `202`, environ 812 événements/s et p99 client de 3,61 s. Mesures locales avec MinIO de substitution, pas une preuve jury.
+- Préflight final actuel : `FAIL` ; notamment preuves non cochées, marqueurs dans des documents existants et liens de l'environnement virtuel local. Le test final devra être réalisé sur une copie propre destinée à la remise, sans `.venv`, et aucune preuve ne doit être cochée sans résultat.
+
 ## Partie 1 — Démarrer le socle
 
 - [ ] `docker compose up -d --pull never` démarre les 12 services, réseau coupé

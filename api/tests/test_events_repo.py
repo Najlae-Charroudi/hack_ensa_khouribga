@@ -19,8 +19,13 @@ class Cursor:
     async def __aexit__(self, *_args):
         pass
 
-    async def executemany(self, sql, rows):
-        self.sql, self.rows = sql, rows
+    def copy(self, sql):
+        self.sql = sql
+        self.rows = []
+        return self
+
+    async def write_row(self, row):
+        self.rows.append(row)
 
 
 class Connection:

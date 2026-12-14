@@ -54,3 +54,11 @@ class IngestRouteTests(unittest.IsolatedAsyncioTestCase):
             response = await ingest_batch(request_for({"logs": ["sensitive"]}))
         self.assertEqual(response.status_code, 503)
         self.assertNotIn(b"private-value", response.body)
+
+    async def test_oversized_body_is_not_passed_to_service(self):
+        result = IngestResult("rejected", None, "structure", 422, None)
+        service = AsyncMock(return_value=result)
+        with patch("app.main.MAX_BATCH_BODY_BYTES", 8), patch("app.main.ingest_batch_service", service):
+            response = await ingest_batch(request_for({"logs": ["sensitive"]}))
+        self.assertEqual(response.status_code, 422)
+        self.assertEqual(service.await_args.args[0], b"")

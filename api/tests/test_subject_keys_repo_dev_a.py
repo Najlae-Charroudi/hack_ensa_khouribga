@@ -5,7 +5,8 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from app.infra.repositories.subject_keys_repo import SubjectKeyErased, ensure_subject_key, read_subject_key
+from app.infra.repositories.subject_keys_repo import SubjectKeyErased, ensure_subject_key, ensure_subject_keys, read_subject_key
+from app.domain.privacy_crypto import wrap_subject_key
 
 
 class Cursor:
@@ -63,3 +64,27 @@ class SubjectKeyTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(SubjectKeyErased):
             await read_subject_key(conn, "pseudo", master_key="master")
         self.assertFalse(any(sql.startswith("INSERT") for sql, _ in conn.calls))
+
+    async def test_batch_keys_reuses_active_does_not_reactivate_and_sorts(self):
+        existing_key = b"x" * 32
+        wrapped = wrap_subject_key(existing_key, master_key="master", subject_pseudo="b")
+
+        class BatchCursor:
+            async def fetchall(self):
+                return [("b", wrapped, None), ("c", None, "destroyed")]
+
+        class BatchConn:
+            def __init__(self):
+                self.calls = []
+
+            async def execute(self, sql, params=None):
+                self.calls.append((sql, params))
+                return BatchCursor()
+
+        conn = BatchConn()
+        keys = await ensure_subject_keys(conn, ["c", "b", "a", "a"], master_key="master")
+        self.assertEqual(conn.calls[0][1][0], ["a", "b", "c"])
+        self.assertEqual(keys["b"], existing_key)
+        self.assertIsNone(keys["c"])
+        self.assertEqual(len(keys["a"]), 32)
+        self.assertEqual(conn.calls[-1][1][0], ["a"])

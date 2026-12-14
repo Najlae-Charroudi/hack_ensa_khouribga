@@ -33,12 +33,15 @@ async def insert_events(
                      cleaned["subject_pseudo"], cleaned["actor_pseudo"], None, cleaned["status"],
                      cleaned["event_type"], cleaned["content_masked"], index, merkle.leaves[index]))
     async with conn.cursor() as cursor:
-        sql_tail = (
+        columns = (
             " (received_at, log_id, batch_id, event_ts, source_type, source_node, "
             "src_ip_pseudo, dst_ip_pseudo, subject_pseudo, actor_pseudo, action, status, event_type, "
-            "content_masked, leaf_index, leaf_hash) VALUES "
-            "(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
+            "content_masked, leaf_index, leaf_hash) FROM STDIN"
         )
-        await cursor.executemany("INSERT INTO events" + sql_tail, rows)
-        await cursor.executemany("INSERT INTO archive_event_index" + sql_tail, rows)
+        # COPY regroupe les écritures tout en restant dans la transaction de
+        # custody et staging ; une erreur annule les deux tables.
+        for table in ("events", "archive_event_index"):
+            async with cursor.copy("COPY " + table + columns) as copy:
+                for row in rows:
+                    await copy.write_row(row)
     return totals

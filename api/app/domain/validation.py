@@ -159,7 +159,8 @@ async def validate_before_replay(
     if not hklib.pow_ok(batch["pow_challenge"], batch["payload_hash"], batch["pow_nonce"], difficulty):
         return reject("pow", 429)
     try:
-        actual_hash = hklib.payload_hash(batch["logs"])
+        canonical_logs = hklib.canonical_json(batch["logs"])
+        actual_hash = hklib.sha256_hex(canonical_logs)
     except (UnicodeError, ValueError, TypeError, RecursionError):
         return reject("hash", 422)
     if not hmac.compare_digest(actual_hash, batch["payload_hash"]):
@@ -172,7 +173,7 @@ async def validate_before_replay(
         return reject("key", 403)
     try:
         key = hklib.load_public_key(batch["public_key"])
-        signature_valid = hklib.verify_signature(key, batch["logs"], batch["signature"])
+        signature_valid = hklib.verify_signature_bytes(key, canonical_logs, batch["signature"])
     except (ValueError, TypeError, UnicodeError):
         signature_valid = False
     if not signature_valid:

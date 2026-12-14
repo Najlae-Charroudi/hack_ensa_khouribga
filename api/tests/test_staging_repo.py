@@ -48,7 +48,7 @@ class Connection:
             return Cursor(self.row)
         if sql.startswith("SELECT storage"):
             return Cursor((self.storage,) if self.storage is not None else None)
-        if sql.startswith("SELECT batch_id FROM"):
+        if sql.startswith("SELECT s.batch_id FROM"):
             return Cursor(rows=[(ID,)])
         if sql.startswith("DELETE"):
             return Cursor((ID,) if self.exists else None)

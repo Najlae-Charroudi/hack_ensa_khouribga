@@ -61,11 +61,14 @@ async def get_staged_archive(conn: Any, batch_id: UUID) -> StagedArchive | None:
 
 
 async def list_staged_batch_ids(conn: Any, *, limit: int) -> list[UUID]:
-    """Sélection stable sans claim ; le verrou de réplication reste nécessaire."""
+    """Priorise N1/N3 non répliqués ; sélection sans claim."""
     if type(limit) is not int or limit < 1:
         raise ValueError("limit must be a positive integer")
     cursor = await conn.execute(
-        "SELECT batch_id FROM archive_staging ORDER BY created_at, batch_id LIMIT %s", (limit,),
+        "SELECT s.batch_id FROM archive_staging AS s JOIN custody AS c ON c.batch_id = s.batch_id "
+        "ORDER BY CASE WHEN c.storage #>> '{nodes,n1,status}' IS DISTINCT FROM 'ok' "
+        "OR c.storage #>> '{nodes,n3,status}' IS DISTINCT FROM 'ok' THEN 0 ELSE 1 END, "
+        "s.created_at, s.batch_id LIMIT %s", (limit,),
     )
     return [row[0] for row in await cursor.fetchall()]
 

@@ -10,6 +10,7 @@ from uuid import UUID
 from app import hklib
 from app.domain.merkle import MerkleBatch
 from app.domain.privacy_crypto import encrypt_sensitive_fields, sanitize_event
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 
 @dataclass(frozen=True)
@@ -39,6 +40,7 @@ def build_archive(
         raise ValueError("expected between 1 and 500 events")
     totals = {kind: 0 for kind in ("token", "password", "cookie", "key")}
     archived = []
+    ciphers: dict[str, Any] = {}
     for event in logs:
         sanitized, counts = sanitize_event(event, hmac_key)
         for kind, count in counts.items():
@@ -46,8 +48,12 @@ def build_archive(
         pseudo = sanitized["subject_pseudo"]
         key = subject_keys[pseudo]
         fields = {name: event[name] for name in ("src_ip", "dst_ip", "subject_id", "actor")}
+        cipher = ciphers.get(pseudo)
+        if cipher is None:
+            cipher = AESGCM(key)
+            ciphers[pseudo] = cipher
         sensitive = encrypt_sensitive_fields(fields, subject_key=key, batch_id=batch_id,
-                                             log_id=UUID(event["log_id"]), subject_pseudo=pseudo)
+                                             log_id=UUID(event["log_id"]), subject_pseudo=pseudo, cipher=cipher)
         archived.append({
             "log_id": sanitized["log_id"], "timestamp": sanitized["timestamp"],
             "source_type": sanitized["source_type"], "source_node": "[REDACTED]",

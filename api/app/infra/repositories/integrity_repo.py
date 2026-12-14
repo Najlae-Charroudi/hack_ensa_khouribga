@@ -54,15 +54,25 @@ async def list_integrity_incidents(conn, *, limit: int = 100, offset: int = 0) -
 
 
 async def fetch_custody_for_integrity(conn, *, limit: int = 100) -> list[dict[str, Any]]:
-    """Fetch custody rows needed by integrity checks (oldest-unverified first)."""
+    """Fetch custody rows needed by integrity checks.
+
+    Le lot le plus récent est toujours vérifié à chaque passage (détection
+    rapide d'une corruption juste après ingestion) ; le reste tourne par
+    ancienneté de dernière vérification.
+    """
     async with conn.cursor() as cur:
         await cur.execute(
             """
-            SELECT seq, batch_id, source_module, payload_hash, merkle_root, previous_hash, current_hash,
-                   created_at, received_at, signature_valid, storage, integrity_status, last_verified_at
-            FROM custody
-            ORDER BY last_verified_at NULLS FIRST, seq ASC
-            LIMIT %s
+            SELECT * FROM (
+                (SELECT seq, batch_id, source_module, payload_hash, merkle_root, previous_hash, current_hash,
+                        created_at, received_at, signature_valid, storage, integrity_status, last_verified_at
+                 FROM custody ORDER BY seq DESC LIMIT 1)
+                UNION ALL
+                (SELECT seq, batch_id, source_module, payload_hash, merkle_root, previous_hash, current_hash,
+                        created_at, received_at, signature_valid, storage, integrity_status, last_verified_at
+                 FROM custody WHERE seq <> (SELECT max(seq) FROM custody)
+                 ORDER BY last_verified_at NULLS FIRST, seq ASC LIMIT %s)
+            ) AS rotation
             """,
             (limit,),
         )

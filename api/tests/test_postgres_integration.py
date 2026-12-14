@@ -60,21 +60,35 @@ async def _run_ingest_concurrent_replay():
     conn = await AsyncConnection.connect(DSN, autocommit=True)
     try:
         await conn.execute(sql.SQL("CREATE SCHEMA {} ").format(sql.Identifier(schema)))
-        await conn.execute(sql.SQL("SET search_path TO {}").format(sql.Identifier(schema)))
+        await conn.execute(sql.SQL("SET search_path TO {}, public").format(sql.Identifier(schema)))
         migrations = Path(__file__).resolve().parents[2] / "db" / "migrations"
         schema_sql = (migrations / "001_socle.sql").read_text(encoding="utf-8")
-        # La vérification Timescale exige les images officielles ; ce test utilise
-        # les mêmes tables et contraintes dans une base PostgreSQL standard.
-        schema_sql = "\n".join(line for line in schema_sql.splitlines() if not line.startswith((
-            "CREATE EXTENSION", "SELECT create_hypertable", "SELECT add_retention_policy",
-        )))
+        if os.environ.get("HK_TEST_TIMESCALE") != "1":
+            # PostgreSQL standard utilise les mêmes tables et contraintes, sans
+            # tester l'extension ni la politique de rétention Timescale.
+            schema_sql = "\n".join(line for line in schema_sql.splitlines() if not line.startswith((
+                "CREATE EXTENSION", "SELECT create_hypertable", "SELECT add_retention_policy",
+            )))
         await conn.execute(schema_sql, prepare=False)
         await conn.execute((migrations / "002_archive_staging.sql").read_text(encoding="utf-8"), prepare=False)
         await conn.execute((migrations / "003_archive_event_index.sql").read_text(encoding="utf-8"), prepare=False)
         pool = AsyncConnectionPool(DSN, min_size=1, max_size=6, open=False,
-                                   kwargs={"options": f"-csearch_path={schema}"})
+                                   kwargs={"options": f"-csearch_path={schema},public"})
         await pool.open(wait=True)
         try:
+            from app.infra.repositories.replication_lock import ReplicationLockLost, try_replication_lock
+            lock_batch = uuid.uuid4()
+            async with try_replication_lock(pool, lock_batch) as lease:
+                assert lease
+                async with lease.connection.transaction():
+                    await lease.assert_held()
+                async with try_replication_lock(pool, lock_batch) as competing:
+                    assert competing is False
+                # Force uniquement le déverrouillage du verrou créé pour ce test.
+                async with lease.connection.transaction():
+                    await lease.connection.execute("SELECT pg_advisory_unlock(hashtextextended(%s, 0))", (lease.key,))
+                    with pytest.raises(ReplicationLockLost):
+                        await lease.assert_held()
             now = datetime.now(timezone.utc)
             batch = _signed_batch(now)
             raw = json.dumps(batch).encode()
@@ -272,6 +286,75 @@ async def _run_ingest_concurrent_replay():
                 async with pool.connection() as check:
                     assert (await (await check.execute("SELECT count(*) FROM archive_staging WHERE batch_id = %s",
                                                       (outage_result.batch_id,))).fetchone())[0] == 0
+
+                # Perte du backend portant le verrou après un PUT réussi :
+                # aucune copie ne doit être déclarée ok et le staging survit.
+                lock_loss_batch = _signed_batch(datetime.now(timezone.utc), subject_id="lock-loss-subject")
+                lock_loss_result = await ingest_batch(
+                    json.dumps(lock_loss_batch).encode(), received_at=datetime.now(timezone.utc), client_ip="127.0.0.1",
+                    pool=pool, hmac_key=settings.hmac_key, master_key=settings.master_key,
+                    generator_fingerprint=hklib.key_fingerprint(lock_loss_batch["public_key"]), pow_window=window,
+                )
+                good_store = MinioStore(clients, bucket=bucket)
+
+                class DisconnectAfterPut:
+                    def __init__(self):
+                        self.triggered = False
+
+                    async def put_object_idempotent(self, node, key, data, *, expected_sha256):
+                        result = await good_store.put_object_idempotent(node, key, data, expected_sha256=expected_sha256)
+                        if not self.triggered:
+                            self.triggered = True
+                            lock_key = f"hk-replication:{lock_loss_result.batch_id}"
+                            async with pool.connection() as killer:
+                                cur = await killer.execute(
+                                    "SELECT pid FROM pg_locks WHERE locktype='advisory' AND granted AND objsubid=1 "
+                                    "AND classid::bigint = ((hashtextextended(%s, 0) >> 32) & 4294967295) "
+                                    "AND objid::bigint = (hashtextextended(%s, 0) & 4294967295)", (lock_key, lock_key),
+                                )
+                                owner = await cur.fetchone()
+                                assert owner is not None
+                                assert (await (await killer.execute("SELECT pg_terminate_backend(%s)", (owner[0],))).fetchone())[0]
+                        return result
+
+                app.state.minio_store = DisconnectAfterPut()
+                interrupted = await run_replication_once(app, limit=20)
+                assert interrupted["failed"] == 1, interrupted
+                async with pool.connection() as check:
+                    state = (await (await check.execute("SELECT storage FROM custody WHERE batch_id = %s",
+                                                        (lock_loss_result.batch_id,))).fetchone())[0]
+                    assert all(state["nodes"][node]["status"] != "ok" for node in ("n1", "n2", "n3"))
+                    assert (await (await check.execute("SELECT count(*) FROM archive_staging WHERE batch_id = %s",
+                                                      (lock_loss_result.batch_id,))).fetchone())[0] == 1
+                app.state.minio_store = good_store
+                assert (await run_replication_once(app, limit=20))["replicated"] == 1
+
+                # Course réelle entre première ingestion et effacement d'un
+                # sujet : dans les deux ordres, aucune clé active ne subsiste.
+                race_batch = _signed_batch(datetime.now(timezone.utc), subject_id="race-subject")
+                race_pseudo = pseudonymize_subject("race-subject", settings.hmac_key)
+
+                async def race_ingest():
+                    return await ingest_batch(
+                        json.dumps(race_batch).encode(), received_at=datetime.now(timezone.utc), client_ip="127.0.0.1",
+                        pool=pool, hmac_key=settings.hmac_key, master_key=settings.master_key,
+                        generator_fingerprint=hklib.key_fingerprint(race_batch["public_key"]), pow_window=window,
+                    )
+
+                async def race_erase():
+                    async with pool.connection() as check:
+                        async with check.transaction():
+                            return await erase_subject(check, subject_pseudo=race_pseudo,
+                                                       headers={**headers, "Authorization": "Bearer jury-token"}, settings=settings)
+
+                race_result, erase_result = await asyncio.gather(race_ingest(), race_erase())
+                assert race_result.http_code == 202 and erase_result["erased"]
+                async with pool.connection() as check:
+                    key_state = await (await check.execute(
+                        "SELECT wrapped_key, destroyed_at FROM subject_keys WHERE subject_pseudo = %s", (race_pseudo,)
+                    )).fetchone()
+                    assert key_state[0] is None and key_state[1] is not None
+
                 # Modifier la version courante N1, puis vérifier la détection
                 # et la restauration depuis N2, pas depuis une ancienne version N1.
                 import io
@@ -280,13 +363,18 @@ async def _run_ingest_concurrent_replay():
                 storage = storages[0][0]
                 corrupt = b"corrupted archive"
                 clients["n1"].put_object(bucket, storage["object_key"], io.BytesIO(corrupt), len(corrupt))
+                bad_manifest = b'{"object_sha256":"attacker-controlled"}'
+                clients["n1"].put_object(bucket, storage["manifest_key"], io.BytesIO(bad_manifest), len(bad_manifest))
                 async with pool.connection() as check:
                     async with check.transaction():
                         integrity = await verify_custody_rows(check, minio_store=app.state.minio_store, limit=100)
                 assert integrity["corrupt"] == 1, integrity
                 assert integrity["restored"] == 1, integrity
+                assert len(integrity["incidents"]) == 2, integrity
                 assert await verify_object(app.state.minio_store, "n1", storage["object_key"],
                                            expected_sha256=storage["object_sha256"])
+                assert await verify_object(app.state.minio_store, "n1", storage["manifest_key"],
+                                           expected_sha256=storage["manifest_sha256"])
 
                 if os.environ.get("HK_TEST_HTTP") == "1":
                     await _exercise_http(pool, schema, bucket, hosts, user, password)
@@ -310,7 +398,7 @@ async def _exercise_http(pool, schema, bucket, hosts, user, password):
 
     batch = _signed_batch(datetime.now(timezone.utc), subject_id="http-integration-subject")
     settings = SimpleNamespace(
-        db_dsn=f"{DSN} options=-csearch_path={schema}", minio_user=user, minio_password=password,
+        db_dsn=f"{DSN} options=-csearch_path={schema},public", minio_user=user, minio_password=password,
         hmac_key="integration-hmac", master_key="integration-master", jury_token="jury-token",
         approval_a="approval-A", approval_b="approval-B", integrity_interval_s=10,
         generator_key_fingerprint=hklib.key_fingerprint(batch["public_key"]),

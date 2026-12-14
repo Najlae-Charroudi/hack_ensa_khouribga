@@ -25,7 +25,7 @@ from app.infra.repositories.custody_repo import (
 from app.infra.repositories.events_repo import insert_events
 from app.infra.repositories.rejections_repo import insert_rejection
 from app.infra.repositories.staging_repo import StagedArchive, insert_staged_archive
-from app.infra.repositories.subject_keys_repo import SubjectKeyErased, ensure_subject_key
+from app.infra.repositories.subject_keys_repo import ensure_subject_keys
 
 
 @dataclass(frozen=True)
@@ -90,15 +90,11 @@ async def ingest_batch(
             async with conn.transaction():
                 # Ordre stable pour éviter les inversions lors de lots multi-sujets.
                 pseudos = sorted({pseudonymize_subject(event["subject_id"], hmac_key) for event in logs})
-                keys: dict[str, bytes] = {}
-                for pseudo in pseudos:
-                    try:
-                        keys[pseudo], _ = await ensure_subject_key(conn, pseudo, master_key=master_key)
-                    except SubjectKeyErased:
-                        # Ne jamais recréer la clé historique : les nouvelles
-                        # données personnelles deviennent irrécupérables dès
-                        # la fin de cette ingestion (clé jetable non stockée).
-                        keys[pseudo] = os.urandom(32)
+                persisted_keys = await ensure_subject_keys(conn, pseudos, master_key=master_key)
+                # Une clé effacée n'est jamais recréée : les nouvelles données
+                # du sujet sont chiffrées par une clé jetable non persistée.
+                keys = {pseudo: key if key is not None else os.urandom(32)
+                        for pseudo, key in persisted_keys.items()}
                 archive, redactions = build_archive(
                     batch_id=batch_id, created_at=batch["created_at"], source_module=batch["source_module"],
                     logs=logs, hmac_key=hmac_key, subject_keys=keys,

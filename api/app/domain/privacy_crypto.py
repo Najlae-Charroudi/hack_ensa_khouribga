@@ -12,6 +12,7 @@ import binascii
 import json
 import os
 import re
+from functools import lru_cache
 from typing import Any
 from uuid import UUID
 
@@ -46,6 +47,12 @@ def pseudonymize_subject(value: str, hmac_key: str) -> str:
 def redact_secrets(text: str) -> tuple[str, dict[str, int]]:
     """Masque des formes connues et retourne les compteurs par catégorie."""
     counts = {kind: 0 for kind in ("token", "password", "cookie", "key")}
+    # Préfiltre exact : aucune règle ne peut correspondre sans l'un de ces
+    # marqueurs. Évite quatre scans regex sur les textes sans secret probable.
+    lowered = text.lower()
+    if ("private key" not in lowered and "bearer" not in lowered and "akia" not in lowered
+            and "asia" not in lowered and "=" not in text and ":" not in text):
+        return text, counts
 
     def replace_pattern(pattern: re.Pattern[str], kind: str, value: str) -> str:
         def replace(_match: re.Match[str]) -> str:
@@ -103,6 +110,7 @@ class CryptoAuthenticationError(ValueError):
     """Enveloppe corrompue ou contexte de déchiffrement incorrect."""
 
 
+@lru_cache(maxsize=4)
 def _wrapping_key(master_key: str) -> bytes:
     if not isinstance(master_key, str) or not master_key:
         raise ValueError("master key must not be empty")
@@ -138,22 +146,30 @@ _SENSITIVE_FIELDS = frozenset({"src_ip", "dst_ip", "subject_id", "actor"})
 
 
 def _sensitive_aad(batch_id: UUID, log_id: UUID, subject_pseudo: str) -> bytes:
-    if not isinstance(batch_id, UUID) or not isinstance(log_id, UUID) or not subject_pseudo:
+    if (not isinstance(batch_id, UUID) or not isinstance(log_id, UUID)
+            or not isinstance(subject_pseudo, str) or not subject_pseudo):
         raise ValueError("invalid encryption context")
-    return hklib.canonical_json({"batch_id": str(batch_id), "log_id": str(log_id),
-                                 "purpose": "hk2026-event-sensitive", "subject_pseudo": subject_pseudo, "v": 1})
+    # Format binaire fixe, authentifié tel quel : pas de JSON par événement.
+    return b"HK2026:event-sensitive:v1\x00" + batch_id.bytes + log_id.bytes + subject_pseudo.encode("utf-8")
 
 
 def encrypt_sensitive_fields(
     fields: dict[str, str], *, subject_key: bytes, batch_id: UUID, log_id: UUID, subject_pseudo: str,
+    cipher: AESGCM | None = None,
 ) -> dict[str, Any]:
-    """Chiffre uniquement les quatre champs personnels autorisés, avec AAD."""
+    """Chiffre uniquement les quatre champs personnels autorisés, avec AAD.
+
+    `cipher` peut être réutilisé pour un même sujet pendant un lot, mais reste
+    local au lot : aucune clé de sujet n'est conservée en cache global.
+    """
     if not isinstance(fields, dict) or fields.keys() != _SENSITIVE_FIELDS or not all(isinstance(v, str) for v in fields.values()):
         raise ValueError("invalid sensitive fields")
     if not isinstance(subject_key, bytes) or len(subject_key) != 32:
         raise ValueError("invalid subject key")
     nonce = os.urandom(12)
-    ciphertext = AESGCM(subject_key).encrypt(nonce, hklib.canonical_json(fields), _sensitive_aad(batch_id, log_id, subject_pseudo))
+    if cipher is None:
+        cipher = AESGCM(subject_key)
+    ciphertext = cipher.encrypt(nonce, hklib.canonical_json(fields), _sensitive_aad(batch_id, log_id, subject_pseudo))
     return {"v": 1, "nonce_b64": base64.b64encode(nonce).decode("ascii"),
             "ciphertext_and_tag_b64": base64.b64encode(ciphertext).decode("ascii")}
 

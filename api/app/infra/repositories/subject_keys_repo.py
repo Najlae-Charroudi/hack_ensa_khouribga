@@ -41,6 +41,52 @@ async def lock_subject(conn: Any, subject_pseudo: str) -> None:
     )
 
 
+async def ensure_subject_keys(conn: Any, subject_pseudos: list[str], *, master_key: str) -> dict[str, bytes | None]:
+    """Obtient les clés d'un lot en peu d'allers-retours PostgreSQL.
+
+    Les verrous sont acquis par ordre de pseudonyme, identiques à ceux de
+    l'effacement. None signifie clé effacée : l'appelant ne doit jamais la
+    recréer. Tout se déroule dans la transaction appelante, sans commit.
+    """
+    if any(not isinstance(pseudo, str) or not pseudo for pseudo in subject_pseudos):
+        raise ValueError("invalid subject pseudonym")
+    pseudos = sorted(set(subject_pseudos))
+    if not pseudos:
+        return {}
+    await conn.execute(
+        "WITH ordered AS MATERIALIZED (SELECT unnest(%s::text[]) AS pseudo ORDER BY pseudo) "
+        "SELECT pg_advisory_xact_lock(hashtextextended('hk-subject:' || pseudo, 0)) FROM ordered",
+        (pseudos,),
+    )
+    cursor = await conn.execute(
+        "SELECT subject_pseudo, wrapped_key, destroyed_at FROM subject_keys "
+        "WHERE subject_pseudo = ANY(%s::text[]) ORDER BY subject_pseudo FOR UPDATE", (pseudos,),
+    )
+    rows = await cursor.fetchall()
+    existing = {row[0]: row for row in rows}
+    wrap_subject_key, unwrap_subject_key = _crypto()
+    keys: dict[str, bytes | None] = {}
+    missing_pseudos: list[str] = []
+    missing_wrapped: list[bytes] = []
+    for pseudo in pseudos:
+        row = existing.get(pseudo)
+        if row is None:
+            key = os.urandom(32)
+            keys[pseudo] = key
+            missing_pseudos.append(pseudo)
+            missing_wrapped.append(wrap_subject_key(key, master_key=master_key, subject_pseudo=pseudo))
+        elif row[1] is None or row[2] is not None:
+            keys[pseudo] = None
+        else:
+            keys[pseudo] = unwrap_subject_key(bytes(row[1]), master_key=master_key, subject_pseudo=pseudo)
+    if missing_pseudos:
+        await conn.execute(
+            "INSERT INTO subject_keys (subject_pseudo, wrapped_key) "
+            "SELECT * FROM unnest(%s::text[], %s::bytea[])", (missing_pseudos, missing_wrapped),
+        )
+    return keys
+
+
 async def get_subject_status(conn, subject_pseudo: str) -> dict[str, Any] | None:
     """Dev B helper: read status without exposing wrapped key."""
     if not subject_pseudo:

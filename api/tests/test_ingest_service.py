@@ -14,7 +14,6 @@ from app.domain.ingest_service import ingest_batch
 from app.domain.pow_window import PowWindow
 from app.domain.validation import ValidationResult
 from app.infra.repositories.custody_repo import CustodyLink, ReplayDetected
-from app.infra.repositories.subject_keys_repo import SubjectKeyErased
 from tests.test_validation_structure import batch_fixture
 
 
@@ -50,7 +49,7 @@ class IngestServiceTests(unittest.IsolatedAsyncioTestCase):
     async def test_valid_batch_commits_everything_before_pending(self):
         validated = ValidationResult(self.batch, None, None, 6)
         with (patch("app.domain.ingest_service.validate_before_replay", AsyncMock(return_value=validated)),
-              patch("app.domain.ingest_service.ensure_subject_key", AsyncMock(return_value=(os.urandom(32), True))),
+              patch("app.domain.ingest_service.ensure_subject_keys", AsyncMock(side_effect=lambda _conn, pseudos, **_kw: {p: os.urandom(32) for p in pseudos})),
               patch("app.domain.ingest_service.hklib.key_fingerprint", return_value="f" * 64),
               patch("app.domain.ingest_service.append_custody", AsyncMock(return_value=CustodyLink("0" * 64, "c" * 64))),
               patch("app.domain.ingest_service.set_initial_storage", AsyncMock()) as set_storage,
@@ -68,7 +67,7 @@ class IngestServiceTests(unittest.IsolatedAsyncioTestCase):
     async def test_replay_rolls_back_then_records_rejection(self):
         validated = ValidationResult(self.batch, None, None, 6)
         with (patch("app.domain.ingest_service.validate_before_replay", AsyncMock(return_value=validated)),
-              patch("app.domain.ingest_service.ensure_subject_key", AsyncMock(return_value=(os.urandom(32), True))),
+              patch("app.domain.ingest_service.ensure_subject_keys", AsyncMock(side_effect=lambda _conn, pseudos, **_kw: {p: os.urandom(32) for p in pseudos})),
               patch("app.domain.ingest_service.hklib.key_fingerprint", return_value="f" * 64),
               patch("app.domain.ingest_service.append_custody", AsyncMock(side_effect=ReplayDetected())),
               patch("app.domain.ingest_service.insert_rejection", AsyncMock()) as reject):
@@ -90,7 +89,7 @@ class IngestServiceTests(unittest.IsolatedAsyncioTestCase):
     async def test_staging_failure_rolls_back_and_never_returns_202(self):
         validated = ValidationResult(self.batch, None, None, 6)
         with (patch("app.domain.ingest_service.validate_before_replay", AsyncMock(return_value=validated)),
-              patch("app.domain.ingest_service.ensure_subject_key", AsyncMock(return_value=(os.urandom(32), True))),
+              patch("app.domain.ingest_service.ensure_subject_keys", AsyncMock(side_effect=lambda _conn, pseudos, **_kw: {p: os.urandom(32) for p in pseudos})),
               patch("app.domain.ingest_service.hklib.key_fingerprint", return_value="f" * 64),
               patch("app.domain.ingest_service.append_custody", AsyncMock(return_value=CustodyLink("0" * 64, "c" * 64))),
               patch("app.domain.ingest_service.set_initial_storage", AsyncMock()),
@@ -103,7 +102,7 @@ class IngestServiceTests(unittest.IsolatedAsyncioTestCase):
     async def test_erased_subject_is_not_reactivated(self):
         validated = ValidationResult(self.batch, None, None, 6)
         with (patch("app.domain.ingest_service.validate_before_replay", AsyncMock(return_value=validated)),
-              patch("app.domain.ingest_service.ensure_subject_key", AsyncMock(side_effect=SubjectKeyErased())),
+              patch("app.domain.ingest_service.ensure_subject_keys", AsyncMock(side_effect=lambda _conn, pseudos, **_kw: {p: None for p in pseudos})),
               patch("app.domain.ingest_service.hklib.key_fingerprint", return_value="f" * 64),
               patch("app.domain.ingest_service.append_custody", AsyncMock(return_value=CustodyLink("0" * 64, "c" * 64))),
               patch("app.domain.ingest_service.set_initial_storage", AsyncMock()),

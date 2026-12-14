@@ -46,6 +46,9 @@ from app.workers import start_workers, stop_workers
 
 BUCKET = "logs"
 NODES = ("n1", "n2", "n3")
+# Les champs du contrat limitent déjà la taille d'un lot valide ; ce plafond
+# évite de charger arbitrairement en mémoire un corps non conforme.
+MAX_BATCH_BODY_BYTES = 32 * 1024 * 1024
 
 
 # --- configuration (noms imposés par le jury) -----------------------------------
@@ -66,7 +69,7 @@ class Settings:
     minio_password: str = field(default_factory=lambda: os.environ.get("HK_MINIO_ROOT_PASSWORD", ""))
     hot_retention_hours: int = field(default_factory=lambda: int(os.environ.get("HK_HOT_RETENTION_HOURS", "24")))
     worm_retention_days: int = field(default_factory=lambda: int(os.environ.get("HK_WORM_RETENTION_DAYS", "365")))
-    integrity_interval_s: int = field(default_factory=lambda: int(os.environ.get("HK_INTEGRITY_INTERVAL_SECONDS", "10")))
+    integrity_interval_s: int = field(default_factory=lambda: int(os.environ.get("HK_INTEGRITY_INTERVAL_SECONDS", "5")))
 
 
 MINIO_HOSTS = {"n1": "warm-n1:9000", "n2": "cold-n2:9000", "n3": "cold-n3:9000"}
@@ -168,9 +171,11 @@ async def check_minio(app: FastAPI, node: str) -> dict:
         ok = await asyncio.wait_for(asyncio.to_thread(app.state.minio[node].bucket_exists, BUCKET), timeout=2)
         status = "healthy" if ok else "degraded"
         metrics.storage_healthy.labels(node=node).set(1 if ok else 0)
+        app.state.storage_health[node] = bool(ok)
         return {"status": status, "latency_ms": round((time.perf_counter() - start) * 1000, 2)}
     except Exception as exc:  # noqa: BLE001
         metrics.storage_healthy.labels(node=node).set(0)
+        app.state.storage_health[node] = False
         return {"status": "unhealthy", "detail": type(exc).__name__}
 
 
@@ -257,6 +262,7 @@ async def lifespan(app: FastAPI):
     settings = Settings()
     app.state.settings = settings
     app.state.pow_window = PowWindow()
+    app.state.storage_health = {}
     app.state.db = AsyncConnectionPool(settings.db_dsn, min_size=2, max_size=10, open=False)
     await app.state.db.open(wait=False)
     app.state.minio = {
@@ -321,13 +327,21 @@ async def prometheus_metrics():
     return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
 
-def todo(part: str) -> JSONResponse:
-    return JSONResponse({"detail": f"non codé ({part} de SUJET.md)"}, status_code=501)
-
-
 @app.post("/ingest/batch")
 async def ingest_batch(request: Request):
-    raw = await request.body()
+    parts: list[bytes] = []
+    body_size = 0
+    too_large = False
+    async for chunk in request.stream():
+        body_size += len(chunk)
+        if body_size > MAX_BATCH_BODY_BYTES:
+            too_large = True
+            parts.clear()
+            break
+        parts.append(chunk)
+    # Un corps trop volumineux suit le rejet structurel normal, avec preuve de
+    # rejet minimale et sans rétention du contenu fourni.
+    raw = b"" if too_large else b"".join(parts)
     start = time.perf_counter()
     received_at = datetime.now(timezone.utc)
     # Comptage défensif : aucune valeur du lot ne doit être journalisée.

@@ -50,13 +50,18 @@ def load_public_key(public_key_b64: str) -> ec.EllipticCurvePublicKey:
     return key
 
 
-def verify_signature(public_key: ec.EllipticCurvePublicKey, logs: list[dict[str, Any]], signature_b64: str) -> bool:
-    """ECDSA P-256/SHA-256, signature DER en Base64, sur les octets du tableau `logs` canonique."""
+def verify_signature_bytes(public_key: ec.EllipticCurvePublicKey, message: bytes, signature_b64: str) -> bool:
+    """Vérifie une signature sur des octets canoniques déjà sérialisés."""
     try:
-        public_key.verify(base64.b64decode(signature_b64, validate=True), canonical_json(logs), ec.ECDSA(hashes.SHA256()))
+        public_key.verify(base64.b64decode(signature_b64, validate=True), message, ec.ECDSA(hashes.SHA256()))
         return True
     except (InvalidSignature, ValueError):
         return False
+
+
+def verify_signature(public_key: ec.EllipticCurvePublicKey, logs: list[dict[str, Any]], signature_b64: str) -> bool:
+    """ECDSA P-256/SHA-256, signature DER en Base64, sur les octets du tableau `logs` canonique."""
+    return verify_signature_bytes(public_key, canonical_json(logs), signature_b64)
 
 
 # --- preuve de travail --------------------------------------------------------
@@ -140,6 +145,24 @@ def custody_hash(previous_hash: str, batch_id: str, payload_hash: str, merkle_ro
 
 # --- pseudonymisation ---------------------------------------------------------
 
+_PSEUDONYM_CACHE: dict[tuple[str, bytes, int], str] = {}
+_PSEUDONYM_CACHE_MAX = 65536
+
+
 def pseudonym(hmac_key: str, value: str, length: int = 16) -> str:
-    """HMAC-SHA256(clé, valeur) tronqué ; jamais un simple SHA-256 devinable."""
-    return hmac.new(hmac_key.encode("utf-8"), value.encode("utf-8"), hashlib.sha256).hexdigest()[:length]
+    """HMAC-SHA256(clé, valeur) tronqué ; jamais un simple SHA-256 devinable.
+
+    Cache mémoire borné, indexé par clé et par empreinte SHA-256 de la valeur :
+    les données personnelles en clair ne sont pas conservées dans le cache.
+    """
+    if not isinstance(hmac_key, str) or not hmac_key or not isinstance(value, str) or not isinstance(length, int):
+        raise TypeError("invalid pseudonym input")
+    cache_key = (hmac_key, hashlib.sha256(value.encode("utf-8")).digest(), length)
+    cached = _PSEUDONYM_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    result = hmac.new(hmac_key.encode("utf-8"), value.encode("utf-8"), hashlib.sha256).hexdigest()[:length]
+    if len(_PSEUDONYM_CACHE) >= _PSEUDONYM_CACHE_MAX:
+        _PSEUDONYM_CACHE.clear()
+    _PSEUDONYM_CACHE[cache_key] = result
+    return result
