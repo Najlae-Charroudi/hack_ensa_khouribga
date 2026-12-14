@@ -1,3 +1,9 @@
+"""Subject key storage (Dev B superset, aligned with Dev A interfaces).
+
+Keeps Dev A lock/ensure/read contract and adds Dev B status/erase helpers.
+No key reactivation after erasure. Caller owns transactions.
+"""
+
 from __future__ import annotations
 
 import os
@@ -6,7 +12,7 @@ from typing import Any
 
 
 class SubjectKeyErased(Exception):
-    """La clé sujet a été effacée ou n'existe pas."""
+    """La clé sujet a été effacée ou n'existe pas / ne peut pas être réactivée."""
 
 
 @dataclass(frozen=True)
@@ -18,7 +24,8 @@ class SubjectKeyStatus:
 
 
 def _crypto():
-    # Dev A component (PR #3). Imported lazily so Dev B modules remain importable.
+    # Dev A component. Lazy import keeps this module importable when Dev A crypto
+    # module is not present in isolated Dev B test runs.
     from app.domain.privacy_crypto import unwrap_subject_key, wrap_subject_key  # type: ignore
 
     return wrap_subject_key, unwrap_subject_key
@@ -27,8 +34,7 @@ def _crypto():
 async def lock_subject(conn: Any, subject_pseudo: str) -> None:
     """Sérialise les opérations sur un même sujet dans la transaction appelante."""
     if not subject_pseudo:
-        raise ValueError("subject pseudonym must not be empty")
-    # xact-scoped advisory lock (released at commit/rollback) to avoid session lock leaks.
+        raise ValueError("subject pseudonym required")
     await conn.execute(
         "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
         (f"hk-subject:{subject_pseudo}",),
@@ -36,6 +42,9 @@ async def lock_subject(conn: Any, subject_pseudo: str) -> None:
 
 
 async def get_subject_status(conn, subject_pseudo: str) -> dict[str, Any] | None:
+    """Dev B helper: read status without exposing wrapped key."""
+    if not subject_pseudo:
+        raise ValueError("subject pseudonym required")
     async with conn.cursor() as cur:
         await cur.execute(
             """
@@ -53,13 +62,9 @@ async def get_subject_status(conn, subject_pseudo: str) -> dict[str, Any] | None
 
 
 async def ensure_subject_key(conn: Any, subject_pseudo: str, *, master_key: str) -> tuple[bytes, bool]:
-    """Retourne la clé brute active ; crée une clé uniquement pour un nouveau sujet.
-
-    Prend le même verrou sujet que l'effacement (transaction appelante).
-    Ne réactive jamais une clé effacée.
-    """
+    """Obtient ou crée la clé active sous verrou ; ne réactive jamais une clé effacée."""
     if not subject_pseudo:
-        raise ValueError("subject pseudonym must not be empty")
+        raise ValueError("subject pseudonym required")
     await lock_subject(conn, subject_pseudo)
     async with conn.cursor() as cur:
         await cur.execute(
@@ -85,9 +90,9 @@ async def ensure_subject_key(conn: Any, subject_pseudo: str, *, master_key: str)
 
 
 async def read_subject_key(conn: Any, subject_pseudo: str, *, master_key: str) -> bytes:
-    """Lit une clé existante active sans jamais la recréer."""
+    """Lit la clé active sous le même verrou ; ne recrée jamais."""
     if not subject_pseudo:
-        raise ValueError("subject pseudonym must not be empty")
+        raise ValueError("subject pseudonym required")
     await lock_subject(conn, subject_pseudo)
     async with conn.cursor() as cur:
         await cur.execute(
@@ -107,12 +112,11 @@ async def read_subject_key(conn: Any, subject_pseudo: str, *, master_key: str) -
 async def erase_subject_key(conn, subject_pseudo: str) -> dict[str, Any]:
     """Crypto-erasure: destroy wrapped key material, keep row/timestamps.
 
-    Idempotent: if already erased, keeps destroyed_at and returns current state.
-    Uses the same subject transaction lock as ensure/read to prevent reactivation races.
+    Idempotent. Uses same subject xact lock as ensure/read to prevent races.
     Does not touch WORM objects/custody/merkle (V2).
     """
     if not subject_pseudo:
-        raise ValueError("subject pseudonym must not be empty")
+        raise ValueError("subject pseudonym required")
     await lock_subject(conn, subject_pseudo)
     async with conn.cursor() as cur:
         await cur.execute(

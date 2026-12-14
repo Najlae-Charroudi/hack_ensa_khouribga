@@ -21,7 +21,6 @@ class ForensicsError(Exception):
 
 
 def _safe_details(*, endpoint: str, http_status: int, query: str, result_count: int | None = None, mode: str = "masked") -> dict[str, Any]:
-    # Never include raw PII/IP/subject; keep minimal metadata only.
     d: dict[str, Any] = {"endpoint": endpoint, "http_status": http_status, "mode": mode}
     if result_count is not None:
         d["result_count"] = result_count
@@ -30,36 +29,53 @@ def _safe_details(*, endpoint: str, http_status: int, query: str, result_count: 
     return d
 
 
+def _normalize_storage(storage: Any) -> dict[str, Any]:
+    return storage if isinstance(storage, dict) else {}
+
+
 def _storage_nodes_from_custody(storage: Any) -> list[str]:
-    if not isinstance(storage, dict):
-        return []
+    storage = _normalize_storage(storage)
     nodes_info = storage.get("nodes") if isinstance(storage.get("nodes"), dict) else storage
-    nodes = []
+    out: list[str] = []
     for node in ("n1", "n2", "n3"):
-        info = nodes_info.get(node)
+        info = nodes_info.get(node) if isinstance(nodes_info, dict) else None
         if isinstance(info, dict) and info.get("status") == "ok":
-            nodes.append(node)
-    if not nodes:
+            out.append(node)
+    if not out:
         for node in ("n1", "n2", "n3"):
-            if node in (nodes_info if isinstance(nodes_info, dict) else {}):
-                nodes.append(node)
-    return nodes
+            if isinstance(nodes_info, dict) and node in nodes_info:
+                out.append(node)
+    return out
 
 
-def _node_object_info(storage: Any, node: str, kind: str = "archive") -> dict[str, Any] | None:
-    if not isinstance(storage, dict):
-        return None
+def _archive_location(storage: Any) -> tuple[str | None, str | None, str | None]:
+    """Return (node, object_key, object_sha256) for Dev A schema or legacy shapes."""
+    storage = _normalize_storage(storage)
+    # Dev A real schema
+    object_key = storage.get("object_key")
+    object_sha = storage.get("object_sha256")
+    if isinstance(object_key, str) and isinstance(object_sha, str):
+        nodes = storage.get("nodes") if isinstance(storage.get("nodes"), dict) else {}
+        for node in ("n1", "n2", "n3"):
+            st = nodes.get(node)
+            if isinstance(st, dict) and st.get("status") == "ok":
+                return node, object_key, object_sha
+        for node in ("n1", "n2", "n3"):
+            if node in nodes:
+                return node, object_key, object_sha
+        return "n1", object_key, object_sha
+
+    # legacy shapes
     nodes_info = storage.get("nodes") if isinstance(storage.get("nodes"), dict) else storage
-    node_info = nodes_info.get(node)
-    if not isinstance(node_info, dict):
-        return None
-    obj = node_info.get(kind)
-    if isinstance(obj, dict) and obj.get("key"):
-        return obj
-    # flat form
-    if node_info.get("key"):
-        return node_info
-    return None
+    for node in ("n1", "n2", "n3"):
+        info = nodes_info.get(node) if isinstance(nodes_info, dict) else None
+        if isinstance(info, dict):
+            archive = info.get("archive") if isinstance(info.get("archive"), dict) else info
+            key = archive.get("key")
+            sha = archive.get("sha256")
+            if isinstance(key, str) and isinstance(sha, str):
+                return node, key, sha
+    return None, None, None
 
 
 def _merkle_siblings_for_leaf(leaves_hex: list[str], leaf_index: int) -> list[dict[str, str]]:
@@ -95,10 +111,9 @@ async def _read_store_bytes(minio_store: Any, node: str, key: str, *, version_id
 
 
 async def _default_decrypt_content(*, event: dict[str, Any], custody: dict[str, Any], settings: Any, minio_store: Any, conn: Any) -> str:
-    """Best-effort decryption of sensitive fields using Dev A components when available.
+    """Controlled decrypt: returns only 4 sensitive fields when dependencies exist.
 
-    Returns JSON string containing only the 4 sensitive fields (src_ip,dst_ip,subject_id,actor).
-    Never returns original free_text/action/source_node (irreversibly redacted by Dev A archive design).
+    Never returns irreversibly redacted free-text/action/source_node.
     """
     if minio_store is None:
         raise ForensicsError(501, "decryption dependency not available", reason="approval")
@@ -106,20 +121,12 @@ async def _default_decrypt_content(*, event: dict[str, Any], custody: dict[str, 
     if not isinstance(storage, dict):
         raise ForensicsError(501, "decryption dependency not available", reason="approval")
 
-    # Locate archive object (prefer n1 then n2/n3).
-    obj_info = None
-    node_used = None
-    for node in ("n1", "n2", "n3"):
-        obj_info = _node_object_info(storage, node, "archive")
-        if obj_info:
-            node_used = node
-            break
-    if not obj_info or not node_used:
+    node, object_key, object_sha = _archive_location(storage)
+    if not node or not object_key or not object_sha:
         raise ForensicsError(501, "decryption dependency not available", reason="approval")
 
     master_key = getattr(settings, "master_key", None) or getattr(settings, "hk_master_key", None)
-    hmac_key = getattr(settings, "hmac_key", None) or getattr(settings, "hk_hmac_key", None)
-    if not master_key or not hmac_key:
+    if not master_key:
         raise ForensicsError(501, "decryption dependency not available", reason="approval")
 
     try:
@@ -128,30 +135,56 @@ async def _default_decrypt_content(*, event: dict[str, Any], custody: dict[str, 
     except Exception as e:
         raise ForensicsError(501, "decryption dependency not available", reason="approval") from e
 
-    archive_bytes = await _read_store_bytes(minio_store, node_used, str(obj_info["key"]), version_id=obj_info.get("version_id"))
+    # Prefer Dev A read_archived_event when available.
+    archived = None
     try:
-        archive = json.loads(archive_bytes.decode("utf-8"))
-    except Exception as e:
-        raise ForensicsError(500, "archive format invalid", reason="approval") from e
-    if not isinstance(archive, dict) or not isinstance(archive.get("events"), list):
-        raise ForensicsError(500, "archive format invalid", reason="approval")
+        from app.infra.minio_store import read_archived_event as _read_archived_event  # type: ignore
+        archived = await _read_archived_event(minio_store, node=node, key=object_key, expected_sha256=object_sha, leaf_index=int(event["leaf_index"]))
+    except ImportError:
+        archived = None
+    except ForensicsError:
+        raise
+    except Exception:
+        archived = None
 
-    target = str(event.get("log_id"))
-    found = None
-    for item in archive["events"]:
-        if isinstance(item, dict) and str(item.get("log_id")) == target:
-            found = item
-            break
-    if found is None:
+    if archived is None:
+        # Fallback: read and parse archive bytes (hash-checked by read path when possible)
+        archive_bytes = await _read_store_bytes(minio_store, node, object_key)
+        # If Dev A verify_object exists, don't trust blindly when hash mismatched.
+        try:
+            from app.infra.minio_store import verify_object as _verify_object  # type: ignore
+            ok = await _verify_object(minio_store, node, object_key, expected_sha256=object_sha)
+            if not ok:
+                raise ForensicsError(409, "archive integrity mismatch", reason="approval")
+        except ForensicsError:
+            raise
+        except Exception:
+            pass
+        try:
+            archive = json.loads(archive_bytes.decode("utf-8"))
+        except Exception as e:
+            raise ForensicsError(500, "archive format invalid", reason="approval") from e
+        events = archive.get("events") if isinstance(archive, dict) else None
+        if not isinstance(events, list):
+            raise ForensicsError(500, "archive format invalid", reason="approval")
+        target = str(event.get("log_id"))
+        for item in events:
+            if isinstance(item, dict) and str(item.get("log_id")) == target:
+                archived = item
+                break
+    if not isinstance(archived, dict):
         raise ForensicsError(404, "event not found in archive", reason="approval")
 
-    sensitive = found.get("sensitive")
-    subject_pseudo = str(found.get("subject_pseudo") or event.get("subject_pseudo") or "")
+    sensitive = archived.get("sensitive")
+    subject_pseudo = str(archived.get("subject_pseudo") or event.get("subject_pseudo") or "")
     if not isinstance(sensitive, dict) or not subject_pseudo:
         raise ForensicsError(501, "decryption dependency not available", reason="approval")
 
-    # read_subject_key requires tx/lock semantics; caller provides conn in tx context.
-    subject_key = await read_subject_key(conn, subject_pseudo, master_key=master_key)
+    try:
+        subject_key = await read_subject_key(conn, subject_pseudo, master_key=master_key)
+    except Exception as e:
+        raise ForensicsError(403, "decryption not permitted or data unavailable", reason="approval") from e
+
     try:
         fields = decrypt_sensitive_fields(
             sensitive,
@@ -161,10 +194,8 @@ async def _default_decrypt_content(*, event: dict[str, Any], custody: dict[str, 
             subject_pseudo=subject_pseudo,
         )
     except Exception as e:
-        # Erased key / bad envelope / auth failure => controlled error (no leak).
         raise ForensicsError(403, "decryption not permitted or data unavailable", reason="approval") from e
 
-    # Return only the 4 authorized fields. Free text was redacted irreversibly.
     return json.dumps(fields, ensure_ascii=False, sort_keys=True)
 
 
@@ -177,15 +208,9 @@ async def search_forensics(
     page: int = 1,
     page_size: int = 20,
     decrypt: bool = False,
-    decrypt_fn=None,  # Optional injected callable; if absent, Dev B attempts controlled default.
+    decrypt_fn=None,
     minio_store: Any = None,
 ) -> dict[str, Any]:
-    """Paginated forensic search (Decision B).
-
-    Returns {"response": ..., "audit": ...}. Raises ForensicsError with .audit.
-    No audit writes here: route writes audits in separate committed transactions so
-    denials are not lost when HTTP errors cause rollback.
-    """
     fh = validate_forensics_headers(headers)
     role = case_id = reason = None
     for k, v in headers.items():
@@ -247,7 +272,6 @@ async def search_forensics(
         content = event.get("content_masked") or ""
         if wants_decrypt:
             if decrypt_fn is not None:
-                # Support legacy fn(event,custody) and richer fn(event,custody,settings,minio_store,conn)
                 try:
                     params = list(inspect.signature(decrypt_fn).parameters.keys())
                 except Exception:

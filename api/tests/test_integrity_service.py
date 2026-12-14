@@ -122,6 +122,60 @@ class IntegrityServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res["checked"], 2)
         self.assertEqual(res["corrupt"], 0)
 
+    async def test_dev_a_storage_schema_and_update_node_state(self):
+        good_a = b"archive"
+        good_m = b"manifest"
+        row = {"seq": 3, "batch_id": "11111111-1111-4111-8111-111111111111", "storage": {
+            "format_version": 1,
+            "object_key": "batches/11111111-1111-4111-8111-111111111111.json",
+            "manifest_key": "batches/11111111-1111-4111-8111-111111111111.manifest.json",
+            "object_sha256": __import__('hashlib').sha256(good_a).hexdigest(),
+            "manifest_sha256": __import__('hashlib').sha256(good_m).hexdigest(),
+            "nodes": {"n1": {"status": "pending", "version_id": None, "manifest_version_id": None, "sha256": __import__('hashlib').sha256(good_a).hexdigest(), "synced_at": None},
+                      "n2": {"status": "ok", "version_id": "v1", "manifest_version_id": "v2", "sha256": __import__('hashlib').sha256(good_a).hexdigest(), "synced_at": "2026-01-01T00:00:00Z"}}
+        }}
+        async def fake_fetch(conn, limit=100):
+            return [row]
+        async def fake_create(conn, **kw):
+            return {"id": 10}
+        async def fake_resolve(conn, incident_id, status="restored"):
+            return None
+        async def fake_audit(conn, **kw):
+            return {"seq": 1}
+        called = {}
+        async def fake_update_node_storage(conn, batch_id, node, state):
+            called['args'] = (str(batch_id), node, state.status, state.version_id, state.manifest_version_id)
+        import types, sys
+        fake_mod = types.ModuleType('app.infra.repositories.custody_repo')
+        class NodeStorageState:
+            def __init__(self, status, version_id, manifest_version_id, sha256, synced_at):
+                self.status=status; self.version_id=version_id; self.manifest_version_id=manifest_version_id; self.sha256=sha256; self.synced_at=synced_at
+        fake_mod.NodeStorageState = NodeStorageState
+        fake_mod.update_node_storage = fake_update_node_storage
+        sys.modules['app.infra.repositories.custody_repo'] = fake_mod
+        origs = (integrity_service.integrity_repo.fetch_custody_for_integrity, integrity_service.integrity_repo.create_integrity_incident, integrity_service.integrity_repo.resolve_integrity_incident, integrity_service.audit_repo.append_audit_event)
+        integrity_service.integrity_repo.fetch_custody_for_integrity = fake_fetch
+        integrity_service.integrity_repo.create_integrity_incident = fake_create
+        integrity_service.integrity_repo.resolve_integrity_incident = fake_resolve
+        integrity_service.audit_repo.append_audit_event = fake_audit
+        store = FakeMinioStore({
+            ("n1","batches/11111111-1111-4111-8111-111111111111.json"): b"corrupt",
+            ("n1","batches/11111111-1111-4111-8111-111111111111.manifest.json"): good_m,
+            ("n2","batches/11111111-1111-4111-8111-111111111111.json"): good_a,
+            ("n2","batches/11111111-1111-4111-8111-111111111111.manifest.json"): good_m,
+        })
+        conn = FakeConn()
+        try:
+            res = await integrity_service.verify_custody_rows(conn, minio_store=store, limit=10)
+        finally:
+            (integrity_service.integrity_repo.fetch_custody_for_integrity, integrity_service.integrity_repo.create_integrity_incident, integrity_service.integrity_repo.resolve_integrity_incident, integrity_service.audit_repo.append_audit_event) = origs
+            sys.modules.pop('app.infra.repositories.custody_repo', None)
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(res["corrupt"], 1)
+        self.assertEqual(res["restored"], 1)
+        self.assertEqual(called['args'][1], 'n1')
+        self.assertEqual(called['args'][2], 'ok')
+
 
 if __name__ == "__main__":
     unittest.main()

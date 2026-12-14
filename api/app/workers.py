@@ -1,35 +1,57 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
+from datetime import datetime, timezone
 from typing import Any
 
 from app.domain.integrity_service import verify_custody_rows
 
 
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
 async def _maybe_await(value: Any) -> Any:
-    if asyncio.iscoroutine(value):
-        return await value
-    return value
+    return await value if inspect.isawaitable(value) else value
 
 
 async def _call_store(store: Any, fn_name: str, /, *args, **kwargs):
     fn = getattr(store, fn_name, None)
     if fn is None:
         raise AttributeError(fn_name)
+    # Try function-style first: fn(store, ...)
     try:
-        # method style
-        return await _maybe_await(fn(*args, **kwargs))
-    except TypeError:
-        # function style: fn(store, ...)
         return await _maybe_await(fn(store, *args, **kwargs))
+    except TypeError:
+        # method-style: fn(...)
+        return await _maybe_await(fn(*args, **kwargs))
+
+
+def _result_version_id(result: Any) -> str | None:
+    if result is None:
+        return None
+    if isinstance(result, dict):
+        v = result.get("version_id")
+        return str(v) if v is not None else None
+    v = getattr(result, "version_id", None)
+    return str(v) if v is not None else None
+
+
+async def _load_custody_storage(conn, batch_id: Any) -> dict[str, Any] | None:
+    async with conn.cursor() as cur:
+        await cur.execute("SELECT storage FROM custody WHERE batch_id = %s", (batch_id,))
+        row = await cur.fetchone()
+    if not row or not isinstance(row[0], dict):
+        return None
+    return row[0]
 
 
 async def run_replication_once(app: Any, *, limit: int = 20) -> dict[str, Any]:
-    """Best-effort replication of staged archives/manifests.
+    """Replicate staged archive+manifest to N1/N2/N3 using Dev A primitives.
 
-    Reuses Dev A primitives when present (staging_repo, replication_lock, minio_store).
-    If required interfaces are missing, returns a structured blocked/no-op report.
-    Never deletes staging unless archive+manifest are confirmed OK on N1/N2/N3.
+    Never deletes staging until all 3 nodes are confirmed ok in custody.storage.
+    Uses custody_repo.update_node_storage (Dev A real contract).
     """
     pool = getattr(app.state, "db", None)
     store = getattr(app.state, "minio_store", None)
@@ -39,20 +61,14 @@ async def run_replication_once(app: Any, *, limit: int = 20) -> dict[str, Any]:
     try:
         from app.infra.repositories import staging_repo  # type: ignore
         from app.infra.repositories.replication_lock import try_replication_lock  # type: ignore
+        from app.infra.repositories.custody_repo import NodeStorageState, update_node_storage  # type: ignore
     except Exception:
         return {"status": "blocked", "reason": "dev_a_replication_primitives_missing", "examined": 0, "replicated": 0, "pending": 0, "failed": 0}
-
-    # custody.storage updater is a shared contract; do not invent it.
-    try:
-        from app.infra.repositories import custody_repo as _custody_repo  # type: ignore
-    except Exception:
-        _custody_repo = None
-    if _custody_repo is None or not hasattr(_custody_repo, "update_replication_status"):
-        return {"status": "blocked", "reason": "custody_storage_update_contract_missing", "examined": 0, "replicated": 0, "pending": 0, "failed": 0}
 
     examined = replicated = pending = failed = 0
     async with pool.connection() as conn:
         batch_ids = await staging_repo.list_staged_batch_ids(conn, limit=limit)
+
     for batch_id in batch_ids:
         examined += 1
         try:
@@ -60,45 +76,75 @@ async def run_replication_once(app: Any, *, limit: int = 20) -> dict[str, Any]:
                 if not acquired:
                     pending += 1
                     continue
+
                 async with pool.connection() as conn:
                     staged = await staging_repo.get_staged_archive(conn, batch_id)
-                if staged is None:
+                    storage = await _load_custody_storage(conn, batch_id)
+                if staged is None or not isinstance(storage, dict):
+                    pending += 1
                     continue
-                # Copy archive + manifest to all nodes idempotently.
+
+                object_key = storage.get("object_key") or f"batches/{batch_id}.json"
+                manifest_key = storage.get("manifest_key") or f"batches/{batch_id}.manifest.json"
+                object_sha = str(storage.get("object_sha256") or staged.archive_sha256)
+                manifest_sha = str(storage.get("manifest_sha256") or staged.manifest_sha256)
+                nodes = storage.get("nodes") if isinstance(storage.get("nodes"), dict) else {}
+
                 all_ok = True
                 for node in ("n1", "n2", "n3"):
-                    for kind, key, data, digest in (
-                        ("archive", f"archives/{batch_id}.json", staged.archive_bytes, staged.archive_sha256),
-                        ("manifest", f"manifests/{batch_id}.json", staged.manifest_bytes, staged.manifest_sha256),
-                    ):
+                    node_state = nodes.get(node) if isinstance(nodes, dict) else None
+                    node_state = node_state if isinstance(node_state, dict) else {}
+                    # Skip nodes already fully ok
+                    if node_state.get("status") == "ok":
+                        continue
+                    try:
+                        arch_res = await _call_store(store, "put_object_idempotent", node, object_key, staged.archive_bytes, expected_sha256=object_sha)
+                        man_res = await _call_store(store, "put_object_idempotent", node, manifest_key, staged.manifest_bytes, expected_sha256=manifest_sha)
+                        state = NodeStorageState(
+                            status="ok",
+                            version_id=_result_version_id(arch_res),
+                            manifest_version_id=_result_version_id(man_res),
+                            sha256=object_sha,
+                            synced_at=_utc_now_iso(),
+                        )
+                        async with pool.connection() as conn:
+                            async with conn.transaction():
+                                await update_node_storage(conn, batch_id, node, state)
+                    except Exception:
+                        all_ok = False
                         try:
-                            await _call_store(store, "put_object_idempotent", node, key, data, expected_sha256=digest)
+                            failed_state = NodeStorageState(
+                                status="failed",
+                                version_id=node_state.get("version_id"),
+                                manifest_version_id=node_state.get("manifest_version_id"),
+                                sha256=object_sha,
+                                synced_at=node_state.get("synced_at"),
+                            )
+                            async with pool.connection() as conn:
+                                async with conn.transaction():
+                                    await update_node_storage(conn, batch_id, node, failed_state)
                         except Exception:
-                            all_ok = False
-                if not all_ok:
-                    failed += 1
-                    continue
-                # Only delete staging when custody/storage confirms all nodes ok.
+                            pass
+
+                # Delete staging only when custody confirms 3 nodes ok (repo checks under lock/tx).
                 async with pool.connection() as conn:
                     async with conn.transaction():
-                        # update_replication_status signature is contract-dependent; call defensively by name.
-                        await _custody_repo.update_replication_status(conn, batch_id=batch_id, nodes=("n1", "n2", "n3"), status="ok")
                         deleted = await staging_repo.delete_staging_if_replicated(conn, batch_id)
                 if deleted:
                     replicated += 1
-                else:
+                elif all_ok:
+                    # all puts succeeded but delete condition not observed; treat as pending
                     pending += 1
+                else:
+                    failed += 1
         except Exception:
             failed += 1
+
     return {"status": "ok", "examined": examined, "replicated": replicated, "pending": pending, "failed": failed}
 
 
 async def integrity_worker(app: Any, *, interval_seconds: int = 10) -> None:
-    """Periodic integrity verification worker.
-
-    Depends on Dev A minio_store in app.state.minio_store (not created here).
-    Uses app.state.db pool from KIT main lifespan.
-    """
+    """Periodic integrity verification worker."""
     while True:
         try:
             minio_store = getattr(app.state, "minio_store", None)
@@ -109,13 +155,12 @@ async def integrity_worker(app: Any, *, interval_seconds: int = 10) -> None:
         except asyncio.CancelledError:
             raise
         except Exception:
-            # Never crash process; metrics/logging wiring is shared (main.py) concern.
             pass
         await asyncio.sleep(interval_seconds)
 
 
 async def replication_worker(app: Any, *, interval_seconds: int = 10) -> None:
-    """Resync staged objects to N1/N2/N3 when Dev A interfaces are available."""
+    """Periodic replication worker (N1/N2/N3)."""
     while True:
         try:
             await run_replication_once(app, limit=20)
