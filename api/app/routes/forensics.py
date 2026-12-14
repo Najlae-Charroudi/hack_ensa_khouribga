@@ -19,6 +19,7 @@ async def forensics_search(
     pool = request.app.state.db
     settings = request.app.state.settings
     decrypt_fn = getattr(request.app.state, "forensics_decrypt_fn", None)  # Dev A may inject
+    minio_store = getattr(request.app.state, "minio_store", None)
     try:
         async with pool.connection() as conn:
             result = await search_forensics(
@@ -30,6 +31,7 @@ async def forensics_search(
                 page_size=page_size,
                 decrypt=decrypt,
                 decrypt_fn=decrypt_fn,
+                minio_store=minio_store,
             )
         # audit success in separate committed tx
         async with pool.connection() as conn:

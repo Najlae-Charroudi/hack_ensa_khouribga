@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import inspect
+import json
 from typing import Any, Mapping
 
 from app import hklib
@@ -31,16 +33,33 @@ def _safe_details(*, endpoint: str, http_status: int, query: str, result_count: 
 def _storage_nodes_from_custody(storage: Any) -> list[str]:
     if not isinstance(storage, dict):
         return []
+    nodes_info = storage.get("nodes") if isinstance(storage.get("nodes"), dict) else storage
     nodes = []
     for node in ("n1", "n2", "n3"):
-        info = storage.get(node)
+        info = nodes_info.get(node)
         if isinstance(info, dict) and info.get("status") == "ok":
             nodes.append(node)
     if not nodes:
         for node in ("n1", "n2", "n3"):
-            if node in storage:
+            if node in (nodes_info if isinstance(nodes_info, dict) else {}):
                 nodes.append(node)
     return nodes
+
+
+def _node_object_info(storage: Any, node: str, kind: str = "archive") -> dict[str, Any] | None:
+    if not isinstance(storage, dict):
+        return None
+    nodes_info = storage.get("nodes") if isinstance(storage.get("nodes"), dict) else storage
+    node_info = nodes_info.get(node)
+    if not isinstance(node_info, dict):
+        return None
+    obj = node_info.get(kind)
+    if isinstance(obj, dict) and obj.get("key"):
+        return obj
+    # flat form
+    if node_info.get("key"):
+        return node_info
+    return None
 
 
 def _merkle_siblings_for_leaf(leaves_hex: list[str], leaf_index: int) -> list[dict[str, str]]:
@@ -48,6 +67,105 @@ def _merkle_siblings_for_leaf(leaves_hex: list[str], leaf_index: int) -> list[di
         raise ValueError("leaf_index out of range")
     leaves = [bytes.fromhex(h) for h in leaves_hex]
     return hklib.merkle_proof(leaves, leaf_index)
+
+
+async def _maybe_await(value: Any) -> Any:
+    return await value if inspect.isawaitable(value) else value
+
+
+async def _read_store_bytes(minio_store: Any, node: str, key: str, *, version_id: str | None = None) -> bytes:
+    read = getattr(minio_store, "read_object", None)
+    if read is None:
+        raise AttributeError("minio_store.read_object missing")
+    try:
+        params = list(inspect.signature(read).parameters.keys())
+    except Exception:
+        params = []
+    if params and params[0] in {"self", "node"}:
+        out = read(node, key, version_id=version_id)
+    else:
+        out = read(minio_store, node, key, version_id=version_id)
+    obj = await _maybe_await(out)
+    if isinstance(obj, (bytes, bytearray)):
+        return bytes(obj)
+    data = getattr(obj, "data", None)
+    if isinstance(data, (bytes, bytearray)):
+        return bytes(data)
+    raise TypeError("unsupported read_object return type")
+
+
+async def _default_decrypt_content(*, event: dict[str, Any], custody: dict[str, Any], settings: Any, minio_store: Any, conn: Any) -> str:
+    """Best-effort decryption of sensitive fields using Dev A components when available.
+
+    Returns JSON string containing only the 4 sensitive fields (src_ip,dst_ip,subject_id,actor).
+    Never returns original free_text/action/source_node (irreversibly redacted by Dev A archive design).
+    """
+    if minio_store is None:
+        raise ForensicsError(501, "decryption dependency not available", reason="approval")
+    storage = custody.get("storage") if isinstance(custody, dict) else None
+    if not isinstance(storage, dict):
+        raise ForensicsError(501, "decryption dependency not available", reason="approval")
+
+    # Locate archive object (prefer n1 then n2/n3).
+    obj_info = None
+    node_used = None
+    for node in ("n1", "n2", "n3"):
+        obj_info = _node_object_info(storage, node, "archive")
+        if obj_info:
+            node_used = node
+            break
+    if not obj_info or not node_used:
+        raise ForensicsError(501, "decryption dependency not available", reason="approval")
+
+    master_key = getattr(settings, "master_key", None) or getattr(settings, "hk_master_key", None)
+    hmac_key = getattr(settings, "hmac_key", None) or getattr(settings, "hk_hmac_key", None)
+    if not master_key or not hmac_key:
+        raise ForensicsError(501, "decryption dependency not available", reason="approval")
+
+    try:
+        from app.domain.privacy_crypto import decrypt_sensitive_fields  # type: ignore
+        from app.infra.repositories.subject_keys_repo import read_subject_key
+    except Exception as e:
+        raise ForensicsError(501, "decryption dependency not available", reason="approval") from e
+
+    archive_bytes = await _read_store_bytes(minio_store, node_used, str(obj_info["key"]), version_id=obj_info.get("version_id"))
+    try:
+        archive = json.loads(archive_bytes.decode("utf-8"))
+    except Exception as e:
+        raise ForensicsError(500, "archive format invalid", reason="approval") from e
+    if not isinstance(archive, dict) or not isinstance(archive.get("events"), list):
+        raise ForensicsError(500, "archive format invalid", reason="approval")
+
+    target = str(event.get("log_id"))
+    found = None
+    for item in archive["events"]:
+        if isinstance(item, dict) and str(item.get("log_id")) == target:
+            found = item
+            break
+    if found is None:
+        raise ForensicsError(404, "event not found in archive", reason="approval")
+
+    sensitive = found.get("sensitive")
+    subject_pseudo = str(found.get("subject_pseudo") or event.get("subject_pseudo") or "")
+    if not isinstance(sensitive, dict) or not subject_pseudo:
+        raise ForensicsError(501, "decryption dependency not available", reason="approval")
+
+    # read_subject_key requires tx/lock semantics; caller provides conn in tx context.
+    subject_key = await read_subject_key(conn, subject_pseudo, master_key=master_key)
+    try:
+        fields = decrypt_sensitive_fields(
+            sensitive,
+            subject_key=subject_key,
+            batch_id=event["batch_id"],
+            log_id=event["log_id"],
+            subject_pseudo=subject_pseudo,
+        )
+    except Exception as e:
+        # Erased key / bad envelope / auth failure => controlled error (no leak).
+        raise ForensicsError(403, "decryption not permitted or data unavailable", reason="approval") from e
+
+    # Return only the 4 authorized fields. Free text was redacted irreversibly.
+    return json.dumps(fields, ensure_ascii=False, sort_keys=True)
 
 
 async def search_forensics(
@@ -59,7 +177,8 @@ async def search_forensics(
     page: int = 1,
     page_size: int = 20,
     decrypt: bool = False,
-    decrypt_fn=None,  # Dev A dependency (optional): async callable(event_row, custody_row)->str
+    decrypt_fn=None,  # Optional injected callable; if absent, Dev B attempts controlled default.
+    minio_store: Any = None,
 ) -> dict[str, Any]:
     """Paginated forensic search (Decision B).
 
@@ -127,9 +246,18 @@ async def search_forensics(
 
         content = event.get("content_masked") or ""
         if wants_decrypt:
-            if decrypt_fn is None:
-                raise deny(501, "decryption dependency not available", "approval", mode="decrypt")
-            content = await decrypt_fn(event, custody)
+            if decrypt_fn is not None:
+                # Support legacy fn(event,custody) and richer fn(event,custody,settings,minio_store,conn)
+                try:
+                    params = list(inspect.signature(decrypt_fn).parameters.keys())
+                except Exception:
+                    params = []
+                if len(params) <= 2:
+                    content = await _maybe_await(decrypt_fn(event, custody))
+                else:
+                    content = await _maybe_await(decrypt_fn(event=event, custody=custody, settings=settings, minio_store=minio_store, conn=conn))
+            else:
+                content = await _default_decrypt_content(event=event, custody=custody, settings=settings, minio_store=minio_store, conn=conn)
 
         storage_nodes = _storage_nodes_from_custody(custody.get("storage"))
         item = build_forensic_proof(
